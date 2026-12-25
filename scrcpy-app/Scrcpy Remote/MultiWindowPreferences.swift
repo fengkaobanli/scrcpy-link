@@ -308,6 +308,9 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         static let vdResolutionCap = "settings.multiwindow.virtual_display.resolution_cap"
         static let vdDesktopModeBlockedDevices = "settings.multiwindow.virtual_display.desktop_mode_blocked_devices"
         static let showLiveTelemetryInFloatingBar = "settings.multiwindow.floating.show_live_telemetry"
+        static let autoEnableMultiWindowAudio = "settings.multiwindow.audio.auto_enable"
+        static let multiWindowAudioDuplicateToPhone = "settings.multiwindow.audio.duplicate_to_phone"
+        static let checkDeviceUnlockBeforeLaunch = "settings.multiwindow.unlock.check_before_launch"
     }
 
     private let defaults: UserDefaults
@@ -418,6 +421,30 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         didSet { defaults.set(showLiveTelemetryInFloatingBar, forKey: Keys.showLiveTelemetryInFloatingBar) }
     }
 
+    /// Automatically start the shared device audio stream once a multi-app virtual window begins streaming.
+    @Published public var autoEnableMultiWindowAudio: Bool {
+        didSet { defaults.set(autoEnableMultiWindowAudio, forKey: Keys.autoEnableMultiWindowAudio) }
+    }
+
+    /// Keep audio playing on the Android phone speaker as well (`audio_dup=true`, Android 13+ playback capture).
+    @Published public var multiWindowAudioDuplicateToPhone: Bool {
+        didSet {
+            defaults.set(multiWindowAudioDuplicateToPhone, forKey: Keys.multiWindowAudioDuplicateToPhone)
+            if oldValue != multiWindowAudioDuplicateToPhone && self === Self.shared {
+                let enabled = multiWindowAudioDuplicateToPhone
+                Task { @MainActor in
+                    NativeVirtualAppAudioCoordinator.shared.handleDuplicateToPhonePreferenceChanged(enabled)
+                }
+            }
+        }
+    }
+
+    /// Check whether the Android device is locked before launching a multi-app virtual window,
+    /// popping a lightweight main-display unlock mini-window when locked.
+    @Published public var checkDeviceUnlockBeforeLaunch: Bool {
+        didSet { defaults.set(checkDeviceUnlockBeforeLaunch, forKey: Keys.checkDeviceUnlockBeforeLaunch) }
+    }
+
     public var secondaryFloatingControls: [FloatingControlItem] {
         let primarySet = Set(primaryFloatingControls)
         return FloatingControlItem.allCases.filter { !primarySet.contains($0) }
@@ -525,6 +552,15 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         }
         self.showLiveTelemetryInFloatingBar = userDefaults.object(forKey: Keys.showLiveTelemetryInFloatingBar) != nil
             ? userDefaults.bool(forKey: Keys.showLiveTelemetryInFloatingBar)
+            : true
+        self.autoEnableMultiWindowAudio = userDefaults.object(forKey: Keys.autoEnableMultiWindowAudio) != nil
+            ? userDefaults.bool(forKey: Keys.autoEnableMultiWindowAudio)
+            : true
+        self.multiWindowAudioDuplicateToPhone = userDefaults.object(forKey: Keys.multiWindowAudioDuplicateToPhone) != nil
+            ? userDefaults.bool(forKey: Keys.multiWindowAudioDuplicateToPhone)
+            : false
+        self.checkDeviceUnlockBeforeLaunch = userDefaults.object(forKey: Keys.checkDeviceUnlockBeforeLaunch) != nil
+            ? userDefaults.bool(forKey: Keys.checkDeviceUnlockBeforeLaunch)
             : true
     }
 

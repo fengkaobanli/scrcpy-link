@@ -42,6 +42,9 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
     public let userId: Int
     public let userLabel: String?
     public let launcherActivity: String?
+    /// Set to `true` when the launcher already completed pre-launch lockscreen verification
+    /// so the newly activated scene doesn't redundantly re-run the lockscreen probe.
+    public let bypassPreLaunchUnlockGate: Bool
 
     public var id: UUID { windowInstanceID }
 
@@ -82,7 +85,8 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
         forceStopBeforeStart: Bool = true,
         userId: Int = 0,
         userLabel: String? = nil,
-        launcherActivity: String? = nil
+        launcherActivity: String? = nil,
+        bypassPreLaunchUnlockGate: Bool = false
     ) {
         self.windowInstanceID = windowInstanceID
         self.sessionID = sessionID
@@ -96,6 +100,7 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
         self.userId = userId
         self.userLabel = userLabel
         self.launcherActivity = launcherActivity
+        self.bypassPreLaunchUnlockGate = bypassPreLaunchUnlockGate
     }
 
     public init(from decoder: Decoder) throws {
@@ -112,6 +117,7 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
         self.userId = try c.decodeIfPresent(Int.self, forKey: .userId) ?? 0
         self.userLabel = try c.decodeIfPresent(String.self, forKey: .userLabel)
         self.launcherActivity = try c.decodeIfPresent(String.self, forKey: .launcherActivity)
+        self.bypassPreLaunchUnlockGate = try c.decodeIfPresent(Bool.self, forKey: .bypassPreLaunchUnlockGate) ?? false
     }
 
     /// Creates a new payload with a fresh `windowInstanceID` so every drag or
@@ -129,7 +135,26 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
             forceStopBeforeStart: forceStopBeforeStart,
             userId: userId,
             userLabel: userLabel,
-            launcherActivity: launcherActivity
+            launcherActivity: launcherActivity,
+            bypassPreLaunchUnlockGate: bypassPreLaunchUnlockGate
+        )
+    }
+
+    public func withBypassPreLaunchUnlockGate(_ bypass: Bool) -> VirtualAppWindowPayload {
+        VirtualAppWindowPayload(
+            windowInstanceID: windowInstanceID,
+            sessionID: sessionID,
+            host: host,
+            port: port,
+            packageName: packageName,
+            appLabel: appLabel,
+            deviceDisplayName: deviceDisplayName,
+            useTailscale: useTailscale,
+            forceStopBeforeStart: forceStopBeforeStart,
+            userId: userId,
+            userLabel: userLabel,
+            launcherActivity: launcherActivity,
+            bypassPreLaunchUnlockGate: bypass
         )
     }
 
@@ -148,7 +173,8 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
             "deviceDisplayName": deviceDisplayName,
             "useTailscale": useTailscale,
             "forceStopBeforeStart": forceStopBeforeStart,
-            "userId": userId
+            "userId": userId,
+            "bypassPreLaunchUnlockGate": bypassPreLaunchUnlockGate
         ]
         if let userLabel { info["userLabel"] = userLabel }
         if let launcherActivity { info["launcherActivity"] = launcherActivity }
@@ -195,6 +221,7 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
         let userId = (info["userId"] as? Int) ?? 0
         let userLabel = info["userLabel"] as? String
         let launcherActivity = info["launcherActivity"] as? String
+        let bypassUnlock = (info["bypassPreLaunchUnlockGate"] as? Bool) ?? false
 
         self.init(
             windowInstanceID: instanceID,
@@ -208,7 +235,8 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
             forceStopBeforeStart: forceStop,
             userId: userId,
             userLabel: userLabel,
-            launcherActivity: launcherActivity
+            launcherActivity: launcherActivity,
+            bypassPreLaunchUnlockGate: bypassUnlock
         )
     }
 }
@@ -338,6 +366,11 @@ public enum ScrcpyV4VideoCodec: String, Codable, CaseIterable {
     }
 }
 
+public enum ScrcpyV4TargetDisplay: Equatable {
+    case virtualDisplay(VirtualDisplaySpec)
+    case mainDisplay(maxSize: Int)
+}
+
 public struct ScrcpyV4ServerLaunchConfig: Equatable {
     /// Dedicated virtual-display server binary (scrcpy v5.2), kept isolated from the
     /// legacy C/SDL3 main-screen mirroring server (`scrcpy-server`, v4.0).
@@ -351,11 +384,14 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
     public static let legacyDeviceJarPath = "/data/local/tmp/scrcpy-server.jar"
 
     public let scid: UInt32
+    public let targetDisplay: ScrcpyV4TargetDisplay
     public let displaySpec: VirtualDisplaySpec
     public let videoCodec: ScrcpyV4VideoCodec
     public let videoBitRate: Int
     public let maxFPS: Int
     public let iFrameIntervalSeconds: Int
+    public let powerOn: Bool
+    public let stayAwake: Bool
     public let vdDestroyContent: Bool
     public let vdSystemDecorations: Bool
     public let vdDesktopMode: Bool
@@ -380,11 +416,14 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         keepActive: Bool = true
     ) {
         self.scid = scid & 0x7FFF_FFFF
+        self.targetDisplay = .virtualDisplay(displaySpec)
         self.displaySpec = displaySpec
         self.videoCodec = videoCodec
         self.videoBitRate = max(500_000, videoBitRate)
         self.maxFPS = max(0, maxFPS)
         self.iFrameIntervalSeconds = max(0, iFrameIntervalSeconds)
+        self.powerOn = false
+        self.stayAwake = false
         self.vdDestroyContent = vdDestroyContent
         self.vdSystemDecorations = vdSystemDecorations
         // scrcpy v5.2 asserts `!vdDesktopMode || vdSystemDecorations`.
@@ -396,9 +435,64 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         self.keepActive = keepActive
     }
 
+    private init(
+        scid: UInt32,
+        mainDisplayMaxSize: Int,
+        videoCodec: ScrcpyV4VideoCodec,
+        videoBitRate: Int,
+        maxFPS: Int,
+        iFrameIntervalSeconds: Int,
+        powerOn: Bool,
+        stayAwake: Bool,
+        keepActive: Bool
+    ) {
+        self.scid = scid & 0x7FFF_FFFF
+        self.targetDisplay = .mainDisplay(maxSize: max(0, mainDisplayMaxSize))
+        self.displaySpec = VirtualDisplaySpec(width: max(360, mainDisplayMaxSize), height: max(640, mainDisplayMaxSize), dpi: 220)
+        self.videoCodec = videoCodec
+        self.videoBitRate = max(500_000, videoBitRate)
+        self.maxFPS = max(0, maxFPS)
+        self.iFrameIntervalSeconds = max(0, iFrameIntervalSeconds)
+        self.powerOn = powerOn
+        self.stayAwake = stayAwake
+        self.vdDestroyContent = false
+        self.vdSystemDecorations = false
+        self.vdDesktopMode = false
+        self.flexDisplay = false
+        self.ignoreVideoEncoderConstraints = false
+        self.vdName = nil
+        self.keepActive = keepActive
+    }
+
+    /// Creates a lightweight main-display (`display_id=0`) configuration for the pre-launch
+    /// lockscreen unlock mini-window: zero SDL3, audio disabled, `power_on=true` to wake screen,
+    /// `stay_awake=false`, `cleanup=false`.
+    public static func mainDisplayUnlockConfig(
+        scid: UInt32,
+        maxSize: Int = 960,
+        videoCodec: ScrcpyV4VideoCodec = .h264,
+        videoBitRate: Int = 2_000_000,
+        maxFPS: Int = 30,
+        iFrameIntervalSeconds: Int = 1,
+        powerOn: Bool = true,
+        stayAwake: Bool = false,
+        keepActive: Bool = true
+    ) -> ScrcpyV4ServerLaunchConfig {
+        ScrcpyV4ServerLaunchConfig(
+            scid: scid,
+            mainDisplayMaxSize: maxSize,
+            videoCodec: videoCodec,
+            videoBitRate: videoBitRate,
+            maxFPS: maxFPS,
+            iFrameIntervalSeconds: iFrameIntervalSeconds,
+            powerOn: powerOn,
+            stayAwake: stayAwake,
+            keepActive: keepActive
+        )
+    }
+
     /// Builds the exact `app_process` shell command for `scrcpy-server` v5.2.
-    /// Uses `cleanup=false` and `power_on=false` so multiple concurrent virtual displays
-    /// never delete each other's JAR or wake/touch the Android phone's physical screen.
+    /// Supports both isolated virtual displays (`new_display=...`) and main-display unlock mirroring (`display_id=0`).
     public func buildShellCommand() -> String {
         let hexSCID = NativeVirtualAppResourceAllocator.hexSCID(scid)
         var args: [String] = [
@@ -416,30 +510,49 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
             "send_dummy_byte=true",
             "send_device_meta=true",
             "send_stream_meta=true",
-            "send_frame_meta=true",
-            "new_display=\(displaySpec.scrcpyFlagValue)",
-            "display_ime_policy=local",
-            "vd_destroy_content=\(vdDestroyContent ? "true" : "false")",
-            "vd_system_decorations=\(vdSystemDecorations ? "true" : "false")",
-            "power_on=false",
-            "cleanup=false",
-            "video_codec=\(videoCodec.rawValue)",
-            "video_bit_rate=\(videoBitRate)"
+            "send_frame_meta=true"
         ]
-        if flexDisplay {
-            args.append("flex_display=true")
+
+        switch targetDisplay {
+        case .virtualDisplay(let spec):
+            args.append(contentsOf: [
+                "new_display=\(spec.scrcpyFlagValue)",
+                "display_ime_policy=local",
+                "vd_destroy_content=\(vdDestroyContent ? "true" : "false")",
+                "vd_system_decorations=\(vdSystemDecorations ? "true" : "false")",
+                "power_on=\(powerOn ? "true" : "false")",
+                "cleanup=false",
+                "video_codec=\(videoCodec.rawValue)",
+                "video_bit_rate=\(videoBitRate)"
+            ])
+            if flexDisplay {
+                args.append("flex_display=true")
+            }
+            if vdDesktopMode && vdSystemDecorations {
+                args.append("vd_desktop_mode=true")
+            }
+            if ignoreVideoEncoderConstraints {
+                args.append("ignore_video_encoder_constraints=true")
+            }
+            if let vdName, !vdName.isEmpty {
+                args.append("vd_name=\(vdName)")
+            } else {
+                args.append("vd_name=scrcpy_\(hexSCID)")
+            }
+        case .mainDisplay(let maxSize):
+            args.append("display_id=0")
+            if maxSize > 0 {
+                args.append("max_size=\(maxSize)")
+            }
+            args.append(contentsOf: [
+                "power_on=\(powerOn ? "true" : "false")",
+                "stay_awake=\(stayAwake ? "true" : "false")",
+                "cleanup=false",
+                "video_codec=\(videoCodec.rawValue)",
+                "video_bit_rate=\(videoBitRate)"
+            ])
         }
-        if vdDesktopMode && vdSystemDecorations {
-            args.append("vd_desktop_mode=true")
-        }
-        if ignoreVideoEncoderConstraints {
-            args.append("ignore_video_encoder_constraints=true")
-        }
-        if let vdName, !vdName.isEmpty {
-            args.append("vd_name=\(vdName)")
-        } else {
-            args.append("vd_name=scrcpy_\(hexSCID)")
-        }
+
         if maxFPS > 0 {
             args.append("max_fps=\(maxFPS)")
         }

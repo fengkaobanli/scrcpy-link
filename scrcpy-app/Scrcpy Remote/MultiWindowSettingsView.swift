@@ -156,6 +156,33 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 }
             }
 
+            // MARK: - Multi-Window Audio & Unlock
+            Section(
+                header: Text(NSLocalizedString("Multi-Window Audio & Unlock", comment: "Multi-window audio and unlock section header")),
+                footer: Text(NSLocalizedString("Multi-app windows share one audio stream per Android device. Phone speaker coexistence requires Android 13+ playback capture. Pre-launch unlock check pops a compact main-screen window only when the phone is locked.", comment: "Multi-window audio and unlock section footer"))
+            ) {
+                Toggle(
+                    NSLocalizedString("Auto-Enable Audio on Multi-App Launch", comment: "Auto-enable multi-app audio toggle"),
+                    isOn: $prefs.autoEnableMultiWindowAudio
+                )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        NSLocalizedString("Keep Audio Playing on Phone (Android 13+)", comment: "Multi-app audio duplicate to phone toggle"),
+                        isOn: $prefs.multiWindowAudioDuplicateToPhone
+                    )
+                    Text(NSLocalizedString("Uses audio_source=playback with audio_dup=true so sound plays on both iPad/iPhone and Android. Changes restart active multi-app audio immediately.", comment: "Duplicate audio to phone explanation"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Toggle(
+                    NSLocalizedString("Check Device Lock Before Opening Multi-App", comment: "Check lockscreen before launch toggle"),
+                    isOn: $prefs.checkDeviceUnlockBeforeLaunch
+                )
+            }
+
             // MARK: - Virtual Display Compatibility (scrcpy v5.2)
             Section(
                 header: Text(NSLocalizedString("Virtual Display Compatibility (v5.2)", comment: "VD compat section header")),

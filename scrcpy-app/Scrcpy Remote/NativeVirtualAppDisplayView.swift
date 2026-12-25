@@ -17,8 +17,24 @@ import CoreMedia
 import SwiftUI
 import UIKit
 
+@MainActor
+public protocol NativeDisplayStreamInteractiveSession: AnyObject {
+    var onVideoSampleBuffer: ((CMSampleBuffer, Bool) -> Void)? { get set }
+    var onRequestLayerFlush: (() -> Void)? { get set }
+    func handleViewportSizeChanged(_ sizePoints: CGSize, scale: CGFloat)
+    nonisolated func currentRemoteVideoSize() -> CGSize
+    nonisolated func sendTouch(action: AndroidMotionEventAction, pointerId: UInt64, remotePoint: CGPoint, pressure: Float)
+    nonisolated func sendScroll(remotePoint: CGPoint, hScroll: Float, vScroll: Float)
+    func sendKeycode(_ keycode: Int32, action: AndroidKeyEventAction, metaState: UInt32)
+    func sendText(_ text: String)
+    func pasteText(_ text: String)
+    nonisolated func resetVideo()
+}
+
+extension NativeVirtualAppSession: NativeDisplayStreamInteractiveSession {}
+
 public final class NativeVirtualAppDisplayUIView: UIView {
-    public weak var session: NativeVirtualAppSession?
+    public weak var session: (any NativeDisplayStreamInteractiveSession)?
 
     public let displayLayer: AVSampleBufferDisplayLayer = {
         let layer = AVSampleBufferDisplayLayer()
@@ -129,7 +145,8 @@ public final class NativeVirtualAppDisplayUIView: UIView {
                 }
                 layerLock.unlock()
                 if needsVideoReset {
-                    session?.resetVideo()
+                    let target = session
+                    target?.resetVideo()
                 }
                 return
             }
@@ -158,7 +175,8 @@ public final class NativeVirtualAppDisplayUIView: UIView {
                 }
                 layerLock.unlock()
                 if needsVideoReset {
-                    session?.resetVideo()
+                    let target = session
+                    target?.resetVideo()
                 }
                 return
             }
@@ -171,7 +189,8 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         layerLock.unlock()
 
         if needsVideoReset {
-            session?.resetVideo()
+            let target = session
+            target?.resetVideo()
         }
     }
 
@@ -296,7 +315,7 @@ public final class NativeVirtualAppDisplayUIView: UIView {
             }
 
             if let androidCode = Self.androidKeycode(for: key.keyCode) {
-                session?.sendKeycode(androidCode, action: .down)
+                session?.sendKeycode(androidCode, action: .down, metaState: 0)
                 handled = true
             } else if !key.characters.isEmpty,
                       !key.modifierFlags.contains(.command),
@@ -315,7 +334,7 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         for press in presses {
             guard let key = press.key else { continue }
             if let androidCode = Self.androidKeycode(for: key.keyCode) {
-                session?.sendKeycode(androidCode, action: .up)
+                session?.sendKeycode(androidCode, action: .up, metaState: 0)
                 handled = true
             }
         }
@@ -373,6 +392,30 @@ struct NativeVirtualAppDisplayRepresentable: UIViewRepresentable {
         if let win = uiView.window {
             onResolveWindow?(win)
         }
+    }
+
+    static func dismantleUIView(_ uiView: NativeVirtualAppDisplayUIView, coordinator: ()) {
+        uiView.flushLayer()
+    }
+}
+
+struct NativeMainDisplayUnlockRepresentable: UIViewRepresentable {
+    @ObservedObject var session: NativeMainDisplayUnlockSession
+
+    func makeUIView(context: Context) -> NativeVirtualAppDisplayUIView {
+        let view = NativeVirtualAppDisplayUIView()
+        view.session = session
+        session.onVideoSampleBuffer = { [weak view] sampleBuffer, flushFirst in
+            view?.enqueueDecodedFrame(sampleBuffer, flushFirst: flushFirst)
+        }
+        session.onRequestLayerFlush = { [weak view] in
+            view?.flushLayer()
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: NativeVirtualAppDisplayUIView, context: Context) {
+        uiView.session = session
     }
 
     static func dismantleUIView(_ uiView: NativeVirtualAppDisplayUIView, coordinator: ()) {

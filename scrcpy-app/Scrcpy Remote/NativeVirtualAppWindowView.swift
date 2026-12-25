@@ -118,6 +118,10 @@ public struct NativeVirtualAppWindowView: View {
     @State private var showNotificationsSheet: Bool = false
     @State private var activeNotificationHub: AndroidCompanionHubClient? = nil
     @State private var hasStartedSession: Bool = false
+    @State private var inlineUnlockSerial: String? = nil
+    @State private var isCheckingPreLaunchLock: Bool = false
+    @State private var pendingLaunchViewportSize: CGSize = .zero
+    @State private var pendingLaunchScale: CGFloat = 2.0
 
     // Compact draggable floating handle & two-level menu state
     @State private var isMenuExpanded: Bool = false
@@ -213,6 +217,33 @@ public struct NativeVirtualAppWindowView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(35)
                 }
+
+                // Inline unlock mini-window fallback (covers iPad drag-out scenes, RemoteAppLauncher drags, and locked reconnects)
+                if let unlockSerial = inlineUnlockSerial {
+                    ZStack {
+                        Color.black.opacity(0.68)
+                            .ignoresSafeArea()
+                        DeviceUnlockMiniWindowView(
+                            serial: unlockSerial,
+                            deviceDisplayName: payload.deviceDisplayName,
+                            targetAppTitle: session.currentAppLabel,
+                            isInlineOverlay: true,
+                            onUnlocked: {
+                                resumeAfterInlineUnlockOverlay()
+                            },
+                            onSkipAndProceed: {
+                                resumeAfterInlineUnlockOverlay()
+                            },
+                            onCancel: {
+                                inlineUnlockSerial = nil
+                                closeThisWindow()
+                            }
+                        )
+                        .padding(16)
+                    }
+                    .transition(.opacity)
+                    .zIndex(50)
+                }
             }
             .onAppear {
                 if let sceneSessionID = hostWindow?.windowScene?.session.persistentIdentifier {
@@ -221,7 +252,13 @@ public struct NativeVirtualAppWindowView: View {
                 guard !hasStartedSession else { return }
                 hasStartedSession = true
                 let scale = hostWindow?.screen.scale ?? UIScreen.main.scale
-                session.start(initialViewportSizePoints: geometry.size, scale: scale)
+                pendingLaunchViewportSize = geometry.size
+                pendingLaunchScale = scale
+                beginLaunchWithInlineUnlockGate(
+                    viewportSize: geometry.size,
+                    scale: scale,
+                    bypassGate: payload.bypassPreLaunchUnlockGate
+                )
                 scheduleHandleDim()
             }
             .onDisappear {
@@ -721,7 +758,7 @@ public struct NativeVirtualAppWindowView: View {
 
             Button {
                 collapseFloatingMenu()
-                session.restart()
+                reconnectWithUnlockGate()
             } label: {
                 Label("Reconnect", systemImage: "bolt.horizontal.circle")
                     .font(.system(size: 10, weight: .semibold))
@@ -866,7 +903,9 @@ public struct NativeVirtualAppWindowView: View {
                 HStack(spacing: 10) {
                     ProgressView()
                         .tint(.white)
-                    Text(NSLocalizedString("Starting virtual window...", comment: "Starting virtual window"))
+                    Text(isCheckingPreLaunchLock
+                         ? NSLocalizedString("Checking device lock status...", comment: "Pre-launch lock status check")
+                         : NSLocalizedString("Starting virtual window...", comment: "Starting virtual window"))
                         .font(.subheadline)
                         .foregroundColor(.white.opacity(0.85))
                         .multilineTextAlignment(.center)
@@ -904,7 +943,7 @@ public struct NativeVirtualAppWindowView: View {
 
                     HStack(spacing: 12) {
                         Button {
-                            session.restart()
+                            reconnectWithUnlockGate()
                         } label: {
                             Label("Reconnect", systemImage: "arrow.clockwise")
                         }
@@ -929,7 +968,7 @@ public struct NativeVirtualAppWindowView: View {
 
                     HStack(spacing: 12) {
                         Button {
-                            session.restart()
+                            reconnectWithUnlockGate()
                         } label: {
                             Label("Retry", systemImage: "arrow.clockwise")
                         }
@@ -1037,6 +1076,56 @@ public struct NativeVirtualAppWindowView: View {
             )
         }
         .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    // MARK: - Inline Pre-Launch & Reconnect Lockscreen Gate
+
+    private func beginLaunchWithInlineUnlockGate(
+        viewportSize: CGSize,
+        scale: CGFloat,
+        bypassGate: Bool
+    ) {
+        guard prefs.checkDeviceUnlockBeforeLaunch, !bypassGate else {
+            session.start(initialViewportSizePoints: viewportSize, scale: scale)
+            return
+        }
+
+        isCheckingPreLaunchLock = true
+        let p = payload
+        Task { @MainActor in
+            let effectiveSerial = await DeviceUnlockCoordinator.resolveEffectiveSerial(
+                sessionID: p.sessionID,
+                host: p.host,
+                port: p.port,
+                deviceDisplayName: p.deviceDisplayName,
+                useTailscale: p.useTailscale
+            )
+            let lockState = await DeviceUnlockCoordinator.shared.evaluateLockStateWithSilentWake(serial: effectiveSerial)
+            isCheckingPreLaunchLock = false
+
+            if lockState == .locked {
+                inlineUnlockSerial = effectiveSerial
+            } else {
+                session.start(initialViewportSizePoints: viewportSize, scale: scale)
+            }
+        }
+    }
+
+    private func reconnectWithUnlockGate() {
+        let size = pendingLaunchViewportSize.width > 100 ? pendingLaunchViewportSize : UIScreen.main.bounds.size
+        let scale = hostWindow?.screen.scale ?? pendingLaunchScale
+        session.stop(silent: true)
+        beginLaunchWithInlineUnlockGate(viewportSize: size, scale: scale, bypassGate: false)
+    }
+
+    private func resumeAfterInlineUnlockOverlay() {
+        inlineUnlockSerial = nil
+        let size = pendingLaunchViewportSize.width > 100 ? pendingLaunchViewportSize : UIScreen.main.bounds.size
+        let scale = hostWindow?.screen.scale ?? pendingLaunchScale
+        // Give Android 200ms after stopping the main-display unlock mirror to free its encoder slot.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            session.start(initialViewportSizePoints: size, scale: scale)
+        }
     }
 
     // MARK: - Close Window

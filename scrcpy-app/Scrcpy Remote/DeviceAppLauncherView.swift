@@ -411,6 +411,7 @@ public struct DeviceAppLauncherView: View {
     @ObservedObject private var windowTracker = NativeVirtualAppWindowTracker.shared
     @ObservedObject private var prefs = MultiWindowPreferencesStore.shared
     @ObservedObject private var iconCache = AndroidAppIconCache.shared
+    @ObservedObject private var unlockCoordinator = DeviceUnlockCoordinator.shared
 
     @State private var apps: [RemoteAndroidApp] = []
     @State private var detectedUsers: [AndroidUserProfile] = []
@@ -629,6 +630,31 @@ public struct DeviceAppLauncherView: View {
         .sheet(isPresented: $showActiveWindowsSheet) {
             ActiveVirtualWindowsSheet()
                 .adaptiveIPadSheetSizing()
+        }
+        .sheet(item: Binding(
+            get: { unlockCoordinator.activeSheetRequest },
+            set: { newValue in
+                if newValue == nil, let current = unlockCoordinator.activeSheetRequest {
+                    unlockCoordinator.cancelUnlock(forDeviceKey: current.deviceKey)
+                }
+            }
+        )) { req in
+            DeviceUnlockMiniWindowView(
+                serial: req.serial,
+                deviceDisplayName: req.deviceDisplayName,
+                targetAppTitle: req.primaryTargetAppTitle,
+                isInlineOverlay: false,
+                onUnlocked: {
+                    unlockCoordinator.completeUnlock(forDeviceKey: req.deviceKey)
+                },
+                onSkipAndProceed: {
+                    unlockCoordinator.skipAndProceed(forDeviceKey: req.deviceKey)
+                },
+                onCancel: {
+                    unlockCoordinator.cancelUnlock(forDeviceKey: req.deviceKey)
+                }
+            )
+            .adaptiveIPadSheetSizing()
         }
         .fullScreenCover(item: $inlinePresentedPayload) { payload in
             NativeVirtualAppWindowView(
@@ -1161,8 +1187,47 @@ public struct DeviceAppLauncherView: View {
         RemoteAppLaunchService.shared.recordRecent(packageName: app.id)
         recentPackages = RemoteAppLaunchService.shared.recentPackages
 
-        MultiWindowVirtualAppOpener.open(payload: payload) { fallbackPayload in
-            inlinePresentedPayload = fallbackPayload
+        guard prefs.checkDeviceUnlockBeforeLaunch else {
+            MultiWindowVirtualAppOpener.open(payload: payload) { fallbackPayload in
+                inlinePresentedPayload = fallbackPayload
+            }
+            return
+        }
+
+        let capturedSessionID = sessionID
+        let capturedHost = host
+        let capturedPort = port
+        let capturedDeviceName = deviceDisplayName
+        let capturedUseTailscale = useTailscale
+        let cachedSerial = resolvedSerial
+
+        Task { @MainActor in
+            let effectiveSerial: String
+            if !cachedSerial.isEmpty {
+                effectiveSerial = cachedSerial
+            } else {
+                effectiveSerial = await DeviceUnlockCoordinator.resolveEffectiveSerial(
+                    sessionID: capturedSessionID,
+                    host: capturedHost,
+                    port: capturedPort,
+                    deviceDisplayName: capturedDeviceName,
+                    useTailscale: capturedUseTailscale
+                )
+                if resolvedSerial.isEmpty {
+                    resolvedSerial = effectiveSerial
+                }
+            }
+
+            unlockCoordinator.requestLaunch(
+                serial: effectiveSerial,
+                deviceDisplayName: capturedDeviceName,
+                appTitle: app.displayName
+            ) {
+                let verifiedPayload = payload.withBypassPreLaunchUnlockGate(true)
+                MultiWindowVirtualAppOpener.open(payload: verifiedPayload) { fallbackPayload in
+                    inlinePresentedPayload = fallbackPayload
+                }
+            }
         }
     }
 

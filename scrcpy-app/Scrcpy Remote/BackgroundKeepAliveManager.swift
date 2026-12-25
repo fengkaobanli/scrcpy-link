@@ -227,6 +227,13 @@ final class BackgroundKeepAliveManager: ObservableObject {
         guard silentAudioActive else { return }
         teardownEngineState()
 
+        // Never deactivate the shared AVAudioSession if any multi-app virtual window
+        // is actively streaming Android audio — otherwise iOS immediately silences it.
+        if NativeVirtualAppAudioCoordinator.hasAnyActiveAudioStreamAtomic {
+            print("🔋 BackgroundKeepAlive: silent audio stopped (keeping AVAudioSession active for multi-app audio)")
+            return
+        }
+
         // Release the audio session and let any paused background players
         // resume. Without notifyOthersOnDeactivation, Music etc. would
         // stay paused after we let go.

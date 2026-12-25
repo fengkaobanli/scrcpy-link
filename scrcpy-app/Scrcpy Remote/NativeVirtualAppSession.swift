@@ -980,7 +980,6 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     /// Records whether this device supports zero-interruption hot `wm density -d` updates.
     @Published public private(set) var supportsHotDPI: Bool? = nil
 
-    private let audioPlayer = NativeVirtualAppAudioPlayer()
     private var explicitOverrideDPI: Int? = nil
     private var forceNoStopOnNextLaunch: Bool = false
     private var isDPIOperationInFlight: Bool = false
@@ -1238,15 +1237,6 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             }
             self.isAutoResizeEnabled = saved.adbOptions.virtualDisplayAutoFitWindow
         }
-
-        self.audioPlayer.onStateChanged = { [weak self] newState in
-            guard let self else { return }
-            self.audioState = newState
-            NativeVirtualAppWindowTracker.shared.updateWindow(
-                windowInstanceID: self.id,
-                isAudioActive: newState.isActive
-            )
-        }
     }
 
     private var isWindowBackgrounded: Bool = false
@@ -1319,12 +1309,15 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     }
 
     deinit {
+        let windowID = id
         let scidToRelease = scid
         let serialToKill = runtimeState.currentResolvedSerial()
         let sh = shellSocket
         let vid = videoSocket
         let ctrl = controlSocket
-        audioPlayer.stop()
+        Task { @MainActor in
+            NativeVirtualAppAudioCoordinator.shared.detachWindow(windowID: windowID)
+        }
         if scidToRelease != 0 {
             let scidHex = String(format: "%08x", scidToRelease & 0x7FFF_FFFF)
             NativeVirtualAppResourceAllocator.shared.releaseSCID(scidToRelease)
@@ -1472,6 +1465,14 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 windowInstanceID: self.id,
                 serial: effectiveSerial
             )
+            NativeVirtualAppAudioCoordinator.shared.attachWindow(
+                windowID: self.id,
+                serial: effectiveSerial,
+                knownAndroidMajorVersion: knownAndroidMajor
+            ) { [weak self] newAudioState in
+                guard let self else { return }
+                self.audioState = newAudioState
+            }
 
             self.ioQueue.async { [weak self] in
                 guard let self, self.isGenerationActive(activeGeneration) else { return }
@@ -1515,8 +1516,9 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         currentDecodeLatencyMs = 0
         currentFrameIntervalMs = 0
         currentTransportRTTMs = 0
-        audioPlayer.stop()
         if !silent {
+            NativeVirtualAppAudioCoordinator.shared.detachWindow(windowID: id)
+            audioState = .muted
             reconnectionPhase = .idle
             hasEverStreamed = false
         }
@@ -1919,6 +1921,15 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     state: .streaming
                 )
                 self.launchInitialAppIfNeeded()
+                let knownMajor = DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(
+                    from: self.desktopModeDeviceOSVersion
+                )
+                NativeVirtualAppAudioCoordinator.shared.autoStartIfEligible(
+                    forWindowID: self.id,
+                    serial: self.resolvedSerial,
+                    knownAndroidMajorVersion: knownMajor,
+                    inWindow: self.resolveHostWindow()
+                )
             }
 
             final class FlushFlagBox: @unchecked Sendable {
@@ -2955,32 +2966,27 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
     }
 
-    // MARK: - Per-Window Independent On-Demand Audio Control
+    // MARK: - Device-Scoped Shared Audio Control
 
     public func toggleAudio(inWindow window: UIWindow?) {
-        if audioState.isActive {
-            audioPlayer.stop()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            RemoteScreenshotController.showToast(
-                message: NSLocalizedString("Window audio muted", comment: "Virtual window audio muted toast"),
-                systemImage: "speaker.slash.fill",
-                tint: .systemGray,
-                in: window
-            )
-            return
-        }
-
         let serial = resolvedSerial
-        let listenPort = Int(ADBClient.shared().listenPort)
-        guard !serial.isEmpty, listenPort > 0 else { return }
-
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        audioPlayer.start(serial: serial, listenPort: listenPort)
-        RemoteScreenshotController.showToast(
-            message: NSLocalizedString("Starting window audio...", comment: "Virtual window audio starting toast"),
-            systemImage: "speaker.wave.2.fill",
-            tint: .systemBlue,
-            in: window
+        guard !serial.isEmpty else { return }
+        let knownMajor = DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(
+            from: desktopModeDeviceOSVersion
+        )
+        NativeVirtualAppAudioCoordinator.shared.attachWindow(
+            windowID: id,
+            serial: serial,
+            knownAndroidMajorVersion: knownMajor
+        ) { [weak self] newAudioState in
+            guard let self else { return }
+            self.audioState = newAudioState
+        }
+        NativeVirtualAppAudioCoordinator.shared.toggleAudio(
+            forWindowID: id,
+            serial: serial,
+            knownAndroidMajorVersion: knownMajor,
+            inWindow: window ?? resolveHostWindow()
         )
     }
 
@@ -3202,13 +3208,12 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     }
 
     private func handleUnexpectedStreamLoss(reason: String) {
-        audioPlayer.stop()
         if isWindowBackgrounded {
             state = .disconnected(reason)
             NativeVirtualAppWindowTracker.shared.updateWindow(
                 windowInstanceID: id,
                 state: .disconnected(reason),
-                isAudioActive: false,
+                isAudioActive: audioState.isActive,
                 isBackgrounded: true
             )
             return
@@ -3216,6 +3221,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         if hasEverStreamed {
             triggerAutoReconnect(reason: reason)
         } else {
+            NativeVirtualAppAudioCoordinator.shared.detachWindow(windowID: id)
+            audioState = .muted
             state = .disconnected(reason)
             NativeVirtualAppWindowTracker.shared.updateWindow(
                 windowInstanceID: id,
@@ -3443,7 +3450,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             let scidToRelease = self.scid
             let serialToKill = self.resolvedSerial
             self.scid = 0
-            self.audioPlayer.stop()
+            NativeVirtualAppAudioCoordinator.shared.detachWindow(windowID: self.id)
+            self.audioState = .muted
             DispatchQueue.global(qos: .utility).async {
                 ctrl?.close()
                 vid?.close()

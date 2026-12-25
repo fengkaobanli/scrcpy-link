@@ -1766,4 +1766,378 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(reloaded.isDesktopModeBlocked(forDeviceKey: keyB) == false)
         #expect(reloaded.desktopModeBlockedDevices.isEmpty)
     }
+
+    // MARK: - Multi-App Shared Audio & Pre-Launch Lockscreen Unlock Tests
+
+    @Test func multiAppAudioProtocol_sourceFallbackFlagsTimeoutAndBufferDeadlockGuard() {
+        // 1. Capture source chain: Android 13+ or unknown tries playback first, then output; Android <13 uses output directly
+        let chain15 = ScrcpyRawAudioProtocol.preferredCaptureSources(knownAndroidMajorVersion: 15, duplicateToPhone: true)
+        #expect(chain15 == [.playback(duplicateToPhone: true), .output])
+        let chainUnknown = ScrcpyRawAudioProtocol.preferredCaptureSources(knownAndroidMajorVersion: nil, duplicateToPhone: false)
+        #expect(chainUnknown == [.playback(duplicateToPhone: false), .output])
+        let chain12 = ScrcpyRawAudioProtocol.preferredCaptureSources(knownAndroidMajorVersion: 12, duplicateToPhone: true)
+        #expect(chain12 == [.output])
+
+        // 2. Command builder for playback(audio_dup=false/true) vs output
+        let playbackMutedPhoneCmd = ScrcpyRawAudioProtocol.buildAudioServerCommand(
+            scid: 0x00AA_BBCC,
+            source: .playback(duplicateToPhone: false)
+        )
+        #expect(playbackMutedPhoneCmd.contains("audio_source=playback"))
+        #expect(playbackMutedPhoneCmd.contains("audio_dup=false"))
+        #expect(playbackMutedPhoneCmd.contains("send_dummy_byte=true"))
+        #expect(playbackMutedPhoneCmd.contains("power_on=false"))
+        #expect(playbackMutedPhoneCmd.contains("audio_codec=raw"))
+
+        let playbackDupCmd = ScrcpyRawAudioProtocol.buildAudioServerCommand(
+            scid: 0x00AA_BBCC,
+            source: .playback(duplicateToPhone: true)
+        )
+        #expect(playbackDupCmd.contains("audio_source=playback"))
+        #expect(playbackDupCmd.contains("audio_dup=true"))
+
+        let outputCmd = ScrcpyRawAudioProtocol.buildAudioServerCommand(
+            scid: 0x00AA_BBCC,
+            source: .output
+        )
+        #expect(outputCmd.contains("audio_source=output"))
+        #expect(!outputCmd.contains("audio_dup="))
+
+        // 3. Fallback classifier & friendly error summary
+        #expect(ScrcpyRawAudioProtocol.shouldFallbackFromPlaybackToOutput(
+            codecID: ScrcpyRawAudioProtocol.disabledCodecID,
+            serverLogs: []
+        ) == true)
+        #expect(ScrcpyRawAudioProtocol.shouldFallbackFromPlaybackToOutput(
+            codecID: nil,
+            serverLogs: ["[server] ERROR: Could not capture audio playback"]
+        ) == true)
+        let summary = ScrcpyRawAudioProtocol.summarizeServerAudioError(
+            codecID: ScrcpyRawAudioProtocol.disabledCodecID,
+            serverLogs: ["[server] WARN: Audio disabled: it is not supported before Android 11"],
+            fallbackError: "raw error"
+        )
+        #expect(!summary.isEmpty && summary != "raw error")
+
+        // 4. Exact scrcpy v5.2 packet flag masks (config = 1 << 62, session = 1 << 63)
+        let sessionFlag: UInt64 = UInt64(1) << 63
+        let configFlag: UInt64 = UInt64(1) << 62
+        let mediaPts: UInt64 = 123_456
+        #expect(ScrcpyRawAudioProtocol.isSessionPacket(ptsAndFlags: sessionFlag) == true)
+        #expect(ScrcpyRawAudioProtocol.isConfigPacket(ptsAndFlags: sessionFlag) == false)
+        #expect(ScrcpyRawAudioProtocol.isConfigPacket(ptsAndFlags: configFlag) == true)
+        #expect(ScrcpyRawAudioProtocol.isSessionPacket(ptsAndFlags: configFlag) == false)
+        #expect(ScrcpyRawAudioProtocol.isConfigPacket(ptsAndFlags: mediaPts) == false)
+
+        // 5. Regression assertion: streaming loop MUST clear SO_RCVTIMEO to 0 (infinite wait during silence)
+        #expect(ScrcpyRawAudioProtocol.streamingReadTimeoutSeconds == 0.0)
+        #expect(ScrcpyRawAudioProtocol.handshakeReadTimeoutSeconds >= 6.0)
+
+        // 6. AudioBufferQueueTracker prevents permanent deadlock when engine stops
+        let tracker = AudioBufferQueueTracker(maxQueuedBuffers: 3)
+        #expect(tracker.tryReserveSlot(engineRunning: false) == false)
+        #expect(tracker.currentQueuedCount == 0)
+        #expect(tracker.tryReserveSlot(engineRunning: true) == true)
+        #expect(tracker.tryReserveSlot(engineRunning: true) == true)
+        #expect(tracker.tryReserveSlot(engineRunning: true) == true)
+        #expect(tracker.tryReserveSlot(engineRunning: true) == false)
+        #expect(tracker.currentQueuedCount == 3)
+        tracker.markBufferCompleted()
+        #expect(tracker.currentQueuedCount == 2)
+        tracker.reset()
+        #expect(tracker.currentQueuedCount == 0)
+        #expect(tracker.tryReserveSlot(engineRunning: true) == true)
+    }
+
+    @Test @MainActor func multiAppAudioCoordinator_sharesSingleInstancePerDeviceAndReleasesOnLastWindowClose() {
+        let suiteName = "com.scrcpy.test.audiocoord.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        let prefs = MultiWindowPreferencesStore(userDefaults: ud)
+
+        var createdPlayers = 0
+        var isMainOccupied = false
+        let coordinator = NativeVirtualAppAudioCoordinator(
+            playerFactory: {
+                createdPlayers += 1
+                return NativeVirtualAppAudioPlayer()
+            },
+            listenPortProvider: { 0 }, // No real ADB port needed for state coordination verification
+            mainScreenOccupancyChecker: { _ in isMainOccupied }
+        )
+
+        let winA = UUID()
+        let winB = UUID()
+        var statesA: [VirtualAppAudioState] = []
+        var statesB: [VirtualAppAudioState] = []
+
+        coordinator.attachWindow(windowID: winA, serial: "192.0.2.55:5555", knownAndroidMajorVersion: 15) { st in
+            statesA.append(st)
+        }
+        coordinator.attachWindow(windowID: winB, serial: "192.0.2.55:5555", knownAndroidMajorVersion: 15) { st in
+            statesB.append(st)
+        }
+
+        #expect(coordinator.attachedWindowCount(forSerial: "192.0.2.55:5555") == 2)
+        #expect(statesA.last == .muted)
+        #expect(statesB.last == .muted)
+
+        // When main screen audio is occupying the same device, toggleAudio must NOT spawn a competing player
+        isMainOccupied = true
+        coordinator.toggleAudio(forWindowID: winA, serial: "192.0.2.55:5555", inWindow: nil, prefs: prefs)
+        #expect(createdPlayers == 0)
+        #expect(coordinator.currentState(forSerial: "192.0.2.55:5555") == .muted)
+
+        // When unblocked, toggling from winA broadcasts state to BOTH winA and winB
+        isMainOccupied = false
+        coordinator.toggleAudio(forWindowID: winA, serial: "192.0.2.55:5555", inWindow: nil, prefs: prefs)
+        #expect(statesA.last?.errorMessage != nil)
+        #expect(statesB.last?.errorMessage != nil)
+
+        // Detaching winA keeps device channel alive for winB; detaching winB releases it completely
+        coordinator.detachWindow(windowID: winA)
+        #expect(coordinator.attachedWindowCount(forSerial: "192.0.2.55:5555") == 1)
+        coordinator.detachWindow(windowID: winB)
+        #expect(coordinator.attachedWindowCount(forSerial: "192.0.2.55:5555") == 0)
+        #expect(coordinator.activeChannelCount == 0)
+    }
+
+    @Test func androidLockStateProbe_parsesUnlockedAsleepLockedMultiUserAndUnknownAcrossROMs() {
+        // 1. AOSP / Pixel unlocked & awake
+        let aospUnlocked = """
+          mDreamingLockscreen=false
+          isStatusBarKeyguard=false
+        ---TRUST---
+          User "Owner" (id=0): deviceLocked=0 locked=false
+        ---POWER---
+          mWakefulness=Awake
+        """
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: aospUnlocked) == .unlocked)
+
+        // 2. Asleep but NO lockscreen security (should silently wake without mini-window)
+        let asleepNoLock = """
+          mDreamingLockscreen=false
+          isStatusBarKeyguard=false
+        ---TRUST---
+          user=0 deviceLocked=0
+        ---POWER---
+          mWakefulness=Asleep
+        """
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: asleepNoLock) == .asleepNoLock)
+
+        // 3. ColorOS / OnePlus locked (mDreamingLockscreen=true)
+        let colorOSLocked = """
+          mDreamingLockscreen=true
+          mShowingLockscreen=true
+        ---TRUST---
+          User 0: deviceLocked=1
+        ---POWER---
+          mWakefulness=Awake
+        """
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: colorOSLocked) == .locked)
+
+        // 4. HyperOS / Xiaomi locked via isStatusBarKeyguard=true
+        let hyperOSLocked = """
+          isStatusBarKeyguard=true
+        ---TRUST---
+        ---POWER---
+          mWakefulness=Dozing
+        """
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: hyperOSLocked) == .locked)
+
+        // 5. One UI locked via mShowingKeyguard=true in trust dump
+        let oneUILocked = """
+        ---TRUST---
+          mShowingKeyguard=true
+        ---POWER---
+          Display Power: state=ON
+        """
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: oneUILocked) == .locked)
+
+        // 6. Cloned user 999 / work profile 10 locked must NOT falsely mark primary user 0 locked
+        let cloneLockedPrimaryUnlocked = """
+          mDreamingLockscreen=false
+        ---TRUST---
+          user=0 deviceLocked=0 locked=false
+          user=999 deviceLocked=1 locked=true
+        ---POWER---
+          mWakefulness=Awake
+        """
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: cloneLockedPrimaryUnlocked) == .unlocked)
+
+        // 7. Empty / unrecognizable output conservatively returns .unknown (never blocks launch)
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: "") == .unknown)
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: "Permission denied") == .unknown)
+    }
+
+    @Test func serverLaunchConfig_mainDisplayUnlockModeBuildsCleanDisplayZeroCommand() {
+        let cfg = ScrcpyV4ServerLaunchConfig.mainDisplayUnlockConfig(
+            scid: 0x0033_4455,
+            maxSize: 960,
+            videoBitRate: 2_000_000,
+            maxFPS: 30
+        )
+        let cmd = cfg.buildShellCommand()
+
+        #expect(cmd.contains("CLASSPATH=/data/local/tmp/scrcpy-server-v52.jar"))
+        #expect(cmd.contains("com.genymobile.scrcpy.Server 5.2"))
+        #expect(cmd.contains("scid=00334455"))
+        #expect(cmd.contains("display_id=0"))
+        #expect(cmd.contains("max_size=960"))
+        #expect(cmd.contains("video=true"))
+        #expect(cmd.contains("audio=false"))
+        #expect(cmd.contains("control=true"))
+        #expect(cmd.contains("power_on=true"))
+        #expect(cmd.contains("stay_awake=false"))
+        #expect(cmd.contains("cleanup=false"))
+        #expect(cmd.contains("video_bit_rate=2000000"))
+        #expect(cmd.contains("max_fps=30"))
+        #expect(!cmd.contains("new_display="))
+        #expect(!cmd.contains("flex_display="))
+        #expect(!cmd.contains("vd_system_decorations="))
+        #expect(!cmd.contains("vd_desktop_mode="))
+        #expect(!cmd.contains("vd_name="))
+    }
+
+    @Test @MainActor func deviceUnlockCoordinator_deduplicatesBySerialHonorsSkipAndBypassToggle() async {
+        let suiteName = "com.scrcpy.test.unlockcoord.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        let prefs = MultiWindowPreferencesStore(userDefaults: ud)
+
+        // 1. Toggle OFF bypasses probe and proceeds synchronously
+        prefs.checkDeviceUnlockBeforeLaunch = false
+        var probeCallCount = 0
+        var launchedApps: [String] = []
+        let offCoord = DeviceUnlockCoordinator(
+            prefs: prefs,
+            probeLockState: { _ in
+                await MainActor.run { probeCallCount += 1 }
+                return .locked
+            },
+            wakeScreen: { _ in },
+            encoderReleaseGraceNanoseconds: 0
+        )
+        offCoord.requestLaunch(serial: "192.0.2.88:5555", deviceDisplayName: "Phone", appTitle: "WeChat") {
+            launchedApps.append("WeChat")
+        }
+        #expect(launchedApps == ["WeChat"])
+        #expect(probeCallCount == 0)
+
+        // 2. Toggle ON + locked device: deduplicates 2 launches on the same serial into ONE mini-window,
+        //    then runs both in order once unlocked.
+        prefs.checkDeviceUnlockBeforeLaunch = true
+        launchedApps.removeAll()
+        let lockedCoord = DeviceUnlockCoordinator(
+            prefs: prefs,
+            probeLockState: { _ in .locked },
+            wakeScreen: { _ in },
+            encoderReleaseGraceNanoseconds: 0
+        )
+        lockedCoord.requestLaunch(serial: "192.0.2.88:5555", deviceDisplayName: "Phone", appTitle: "WeChat") {
+            launchedApps.append("WeChat")
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(lockedCoord.activeSheetRequest != nil)
+        #expect(lockedCoord.pendingLaunchCount(forSerial: "192.0.2.88:5555") == 1)
+
+        // Second concurrent launch on same serial queues behind the same active sheet request
+        lockedCoord.requestLaunch(serial: "192.0.2.88:5555", deviceDisplayName: "Phone", appTitle: "Bilibili") {
+            launchedApps.append("Bilibili")
+        }
+        #expect(lockedCoord.pendingLaunchCount(forSerial: "192.0.2.88:5555") == 2)
+        #expect(lockedCoord.activeSheetRequest?.pendingAppTitles == ["WeChat", "Bilibili"])
+        #expect(launchedApps.isEmpty)
+
+        // Complete unlock -> closes sheet and runs both queued launches in order
+        let deviceKey = DeviceUnlockCoordinator.normalizedDeviceKey(forSerial: "192.0.2.88:5555")
+        lockedCoord.completeUnlock(forDeviceKey: deviceKey)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(lockedCoord.activeSheetRequest == nil)
+        #expect(launchedApps == ["WeChat", "Bilibili"])
+
+        // 3. Skip & Open proceeds immediately; Cancel clears queue without running
+        launchedApps.removeAll()
+        lockedCoord.requestLaunch(serial: "192.0.2.90:5555", deviceDisplayName: "Phone2", appTitle: "Settings") {
+            launchedApps.append("Settings")
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let key2 = DeviceUnlockCoordinator.normalizedDeviceKey(forSerial: "192.0.2.90:5555")
+        lockedCoord.skipAndProceed(forDeviceKey: key2)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(launchedApps == ["Settings"])
+
+        launchedApps.removeAll()
+        lockedCoord.requestLaunch(serial: "192.0.2.91:5555", deviceDisplayName: "Phone3", appTitle: "Maps") {
+            launchedApps.append("Maps")
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let key3 = DeviceUnlockCoordinator.normalizedDeviceKey(forSerial: "192.0.2.91:5555")
+        lockedCoord.cancelUnlock(forDeviceKey: key3)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(lockedCoord.activeSheetRequest == nil)
+        #expect(launchedApps.isEmpty)
+
+        // 4. Silent wake path for .asleepNoLock -> wakes screen and proceeds without showing unlock sheet
+        var wakeCalled = false
+        var asleepStage = 0
+        let wakeCoord = DeviceUnlockCoordinator(
+            prefs: prefs,
+            probeLockState: { _ in
+                let cur = await MainActor.run { () -> Int in
+                    let v = asleepStage
+                    asleepStage += 1
+                    return v
+                }
+                return cur == 0 ? .asleepNoLock : .unlocked
+            },
+            wakeScreen: { _ in
+                await MainActor.run { wakeCalled = true }
+            },
+            encoderReleaseGraceNanoseconds: 0
+        )
+        launchedApps.removeAll()
+        wakeCoord.requestLaunch(serial: "192.0.2.92:5555", deviceDisplayName: "Phone4", appTitle: "Notes") {
+            launchedApps.append("Notes")
+        }
+        try? await Task.sleep(nanoseconds: 320_000_000)
+        #expect(wakeCalled == true)
+        #expect(wakeCoord.activeSheetRequest == nil)
+        #expect(launchedApps == ["Notes"])
+    }
+
+    @Test func multiWindowPreferences_audioAndUnlockDefaultsAndPersistence() {
+        let suiteName = "com.scrcpy.test.audiounlockprefs.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        let store = MultiWindowPreferencesStore(userDefaults: ud)
+        #expect(store.autoEnableMultiWindowAudio == true)
+        #expect(store.multiWindowAudioDuplicateToPhone == false)
+        #expect(store.checkDeviceUnlockBeforeLaunch == true)
+
+        store.autoEnableMultiWindowAudio = false
+        store.multiWindowAudioDuplicateToPhone = true
+        store.checkDeviceUnlockBeforeLaunch = false
+
+        let reloaded = MultiWindowPreferencesStore(userDefaults: ud)
+        #expect(reloaded.autoEnableMultiWindowAudio == false)
+        #expect(reloaded.multiWindowAudioDuplicateToPhone == true)
+        #expect(reloaded.checkDeviceUnlockBeforeLaunch == false)
+
+        // Also verify payload bypassPreLaunchUnlockGate defaults false and round-trips through Codable & NSUserActivity
+        let payload = VirtualAppWindowPayload(
+            sessionID: UUID(),
+            host: "192.0.2.10",
+            port: "5555",
+            packageName: "com.tencent.mm",
+            appLabel: "WeChat",
+            deviceDisplayName: "Phone"
+        )
+        #expect(payload.bypassPreLaunchUnlockGate == false)
+        let bypassed = payload.withBypassPreLaunchUnlockGate(true)
+        #expect(bypassed.bypassPreLaunchUnlockGate == true)
+        let restored = VirtualAppWindowPayload(userActivity: bypassed.toUserActivity())
+        #expect(restored?.bypassPreLaunchUnlockGate == true)
+    }
 }
