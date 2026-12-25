@@ -440,7 +440,7 @@ public struct DeviceNotificationsSheet: View {
                             Label("Notification Access Required", systemImage: "bell.slash.fill")
                                 .font(.headline)
                                 .foregroundColor(.orange)
-                            Text("Grant Scrcpy Companion notification access on your Android phone to receive real-time notifications and media controls.")
+                            Text("Grant Scrcpy Cam notification access on your Android phone to receive real-time notifications and media controls.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
 

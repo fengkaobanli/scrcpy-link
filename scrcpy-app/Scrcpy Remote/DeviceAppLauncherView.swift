@@ -1247,9 +1247,9 @@ public struct DeviceAppLauncherView: View {
                     _ = adb.executeADBCommand(["connect", effectiveSerial], returnCode: &rc)
                 }
 
-                // PRIMARY PATH (Android-Dex Feature Hub APK Architecture):
-                // Auto-install/start our lightweight open-source Companion APK (`com.scrcpy.remote.companion`, 28 KB)
-                // running in a real Android Application context (authentic OEM theme icons + LauncherApps clone labels).
+                // PRIMARY PATH (Unified Scrcpy Cam v1.1.0+ Companion Service, with legacy APK fallback):
+                // Connects to `localabstract:scrcpy_companion` running in `com.fengkaobanli.scrcpycam`
+                // (authentic OEM theme icons + LauncherApps clone labels).
                 let cloneHintOut = Self.runShellQuery(
                     serial: effectiveSerial,
                     listenPort: listenPort,

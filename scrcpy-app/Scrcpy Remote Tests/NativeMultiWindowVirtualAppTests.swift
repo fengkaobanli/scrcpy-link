@@ -816,8 +816,12 @@ struct NativeMultiWindowVirtualAppTests {
             ?? Bundle.main.path(forResource: AndroidCompanionProtocol.bundledResourceName, ofType: "apk")
         #expect(bundledAPK != nil)
 
-        // Companion socket protocol framing tests
-        #expect(AndroidCompanionProtocol.expectedVersionCode == 3)
+        // Companion socket protocol framing tests (unified Scrcpy Cam v1.1.0+ contract)
+        #expect(AndroidCompanionProtocol.unifiedPackageName == "com.fengkaobanli.scrcpycam")
+        #expect(AndroidCompanionProtocol.unifiedExpectedVersionCode == 2)
+        #expect(AndroidCompanionProtocol.unifiedExpectedVersionName == "1.1.0")
+        #expect(AndroidCompanionProtocol.expectedVersionCode == 2)
+        #expect(AndroidCompanionProtocol.expectedProtocolVersion == 3)
         #expect(AndroidCompanionProtocol.buildListRequest(extraClones: ["com.tencent.mm", "bad pkg"]) == "LIST extra_clones=com.tencent.mm\n")
         #expect(AndroidCompanionProtocol.buildIconsRequest(mode: "auto", iconSize: 112, includeSystemApps: false, extraClones: ["com.tencent.mm"]) == "ICONS mode=auto size=112 system=0 extra_clones=com.tencent.mm\n")
         let pong = AndroidCompanionProtocol.parsePongLine("PONG\t3\tOnePlus\t36\n")
@@ -948,9 +952,142 @@ struct NativeMultiWindowVirtualAppTests {
             Issue.record("Failed to parse permissions JSON")
         }
 
-        #expect(CompanionHubProtocolParser.buildAllowNotificationListenerShellCommand().contains("cmd notification allow_listener"))
+        #expect(CompanionHubProtocolParser.notificationListenerComponent == "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener")
+        #expect(CompanionHubProtocolParser.buildAllowNotificationListenerShellCommand() == "cmd notification allow_listener com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener 2>&1")
         let cmdLine = CompanionHubProtocolParser.buildCommandLine(action: "set_volume", extras: ["stream": "music", "value": 10])
         #expect(cmdLine.hasPrefix("CMD {") && cmdLine.contains("set_volume") && cmdLine.hasSuffix("\n"))
+    }
+
+    @Test func unifiedScrcpyCam_contractCommandsStatusAndBackwardCompatibility() {
+        // 1. Exact Android unified contract constants (`com.fengkaobanli.scrcpycam`, v1.1.0 / versionCode >= 2)
+        #expect(AndroidCompanionProtocol.unifiedPackageName == "com.fengkaobanli.scrcpycam")
+        #expect(AndroidCompanionProtocol.unifiedServiceComponent == "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService")
+        #expect(AndroidCompanionProtocol.unifiedNotificationListenerComponent == "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener")
+        #expect(AndroidCompanionProtocol.unifiedLaunchActivityComponent == "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity")
+
+        // 2. Preferred target resolution + fallback launch / grant shell commands
+        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 2, legacyVersionCode: 0) == .unified)
+        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 2, legacyVersionCode: 3) == .unified)
+        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 1, legacyVersionCode: 0) == .none)
+        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 1, legacyVersionCode: 3) == .legacy)
+        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 0, legacyVersionCode: 3) == .legacy)
+        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 0, legacyVersionCode: 0) == .none)
+
+        let unifiedStartCmd = AndroidCompanionProtocol.buildStartServiceShellCommand(for: .unified)
+        #expect(unifiedStartCmd.contains("am start-foreground-service -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService"))
+        #expect(unifiedStartCmd.contains("am startservice -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService"))
+        let unifiedLaunchCmd = AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: .unified)
+        #expect(unifiedLaunchCmd == "am start -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity 2>&1")
+        let unifiedGrantCmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: .unified)
+        #expect(unifiedGrantCmd == "cmd notification allow_listener com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener 2>&1")
+
+        let legacyStartCmd = AndroidCompanionProtocol.buildStartServiceShellCommand(for: .legacy)
+        #expect(legacyStartCmd.contains("com.scrcpy.remote.companion/.CompanionService"))
+        let legacyLaunchCmd = AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: .legacy)
+        #expect(legacyLaunchCmd == "am start -n com.scrcpy.remote.companion/.CompanionLaunchActivity 2>&1")
+        let legacyGrantCmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: .legacy)
+        #expect(legacyGrantCmd == "cmd notification allow_listener com.scrcpy.remote.companion/.CompanionNotificationListener 2>&1")
+        #expect(AndroidCompanionProtocol.buildUninstallLegacyCompanionCommand() == "pm uninstall com.scrcpy.remote.companion 2>&1")
+
+        // 3. `enabled_notification_listeners` parsing without cross-package false positives + safe merge
+        let unifiedOnlyListeners = "com.android.systemui/.NotificationListener:com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
+        let unifiedParsed = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: unifiedOnlyListeners)
+        #expect(unifiedParsed.unifiedGranted == true)
+        #expect(unifiedParsed.legacyGranted == false)
+
+        let legacyOnlyListeners = "com.android.systemui/.NotificationListener:com.scrcpy.remote.companion/.CompanionNotificationListener"
+        let legacyParsed = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: legacyOnlyListeners)
+        #expect(legacyParsed.unifiedGranted == false)
+        #expect(legacyParsed.legacyGranted == true)
+
+        let emptyParsed = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: "null\n")
+        #expect(emptyParsed.unifiedGranted == false)
+        #expect(emptyParsed.legacyGranted == false)
+
+        let mergedOnce = AndroidCompanionProtocol.buildMergedEnabledListenersValue(
+            existingOutput: "com.android.systemui/.NotificationListener\n",
+            adding: AndroidCompanionProtocol.unifiedNotificationListenerComponent
+        )
+        #expect(mergedOnce == "com.android.systemui/.NotificationListener:com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener")
+        let mergedTwice = AndroidCompanionProtocol.buildMergedEnabledListenersValue(
+            existingOutput: mergedOnce,
+            adding: AndroidCompanionProtocol.unifiedNotificationListenerComponent
+        )
+        #expect(mergedTwice == mergedOnce)
+        #expect(AndroidCompanionProtocol.buildMergedEnabledListenersValue(existingOutput: "null", adding: AndroidCompanionProtocol.unifiedNotificationListenerComponent) == AndroidCompanionProtocol.unifiedNotificationListenerComponent)
+
+        // 4. Unified v1.1.0+ (versionCode >= 2), clean install (no legacy residue)
+        let unifiedDumpV2 = "    versionCode=2 minSdk=26 targetSdk=35\n    versionName=1.1.0\n"
+        let pongV3 = AndroidCompanionProtocol.PongInfo(protocolVersion: 3, brand: "OPPO", sdkInt: 35)
+        let cleanUnifiedReport = AndroidEcosystemStatusReport.build(
+            serial: "192.168.1.88:5555",
+            unifiedDumpsysOutput: unifiedDumpV2,
+            legacyDumpsysOutput: "",
+            enabledListenersOutput: unifiedOnlyListeners,
+            pong: pongV3,
+            camPortReachable: true
+        )
+        #expect(cleanUnifiedReport.isUnifiedApp == true)
+        #expect(cleanUnifiedReport.needsUnifiedUpgrade == false)
+        #expect(cleanUnifiedReport.installState == .unifiedReady)
+        #expect(cleanUnifiedReport.preferredLaunchTarget == .unified)
+        #expect(cleanUnifiedReport.hasLegacyStandaloneResidue == false)
+        #expect(cleanUnifiedReport.isUsingLegacyCompanionFallback == false)
+        #expect(cleanUnifiedReport.notificationAccessGranted == true)
+        #expect(cleanUnifiedReport.companionService.isRunning == true)
+        #expect(cleanUnifiedReport.companionService.protocolVersion == 3)
+        #expect(cleanUnifiedReport.remoteCamService.isPortReachable == true)
+
+        // 5. Outdated Scrcpy Cam v1.0.0 (versionCode == 1) -> prompts upgrade to unified v1.1.0+
+        let unifiedDumpV1 = "    versionCode=1 minSdk=26 targetSdk=35\n    versionName=1.0.0\n"
+        let outdatedCamReport = AndroidEcosystemStatusReport.build(
+            serial: "192.168.1.88:5555",
+            unifiedDumpsysOutput: unifiedDumpV1,
+            legacyDumpsysOutput: "",
+            enabledListenersOutput: "",
+            pong: nil,
+            camPortReachable: false
+        )
+        #expect(outdatedCamReport.isUnifiedApp == false)
+        #expect(outdatedCamReport.needsUnifiedUpgrade == true)
+        #expect(outdatedCamReport.installState == .unifiedNeedsUpgrade)
+        #expect(outdatedCamReport.preferredLaunchTarget == .none)
+        #expect(outdatedCamReport.hasLegacyStandaloneResidue == false)
+
+        // 6. Legacy standalone Companion only -> backward compatibility mode
+        let legacyDumpV3 = "    versionCode=3 minSdk=24 targetSdk=34\n    versionName=1.2.0\n"
+        let legacyOnlyReport = AndroidEcosystemStatusReport.build(
+            serial: "192.168.1.88:5555",
+            unifiedDumpsysOutput: "",
+            legacyDumpsysOutput: legacyDumpV3,
+            enabledListenersOutput: legacyOnlyListeners,
+            pong: pongV3,
+            camPortReachable: false
+        )
+        #expect(legacyOnlyReport.isUnifiedApp == false)
+        #expect(legacyOnlyReport.needsUnifiedUpgrade == false)
+        #expect(legacyOnlyReport.installState == .legacyCompatibilityMode)
+        #expect(legacyOnlyReport.isUsingLegacyCompanionFallback == true)
+        #expect(legacyOnlyReport.preferredLaunchTarget == .legacy)
+        #expect(legacyOnlyReport.hasLegacyStandaloneResidue == false)
+        #expect(legacyOnlyReport.notificationAccessGranted == true)
+
+        // 7. Unified v1.1.0+ installed alongside deprecated standalone package -> residue warning + requires unified listener grant
+        let residueReport = AndroidEcosystemStatusReport.build(
+            serial: "192.168.1.88:5555",
+            unifiedDumpsysOutput: unifiedDumpV2,
+            legacyDumpsysOutput: legacyDumpV3,
+            enabledListenersOutput: legacyOnlyListeners,
+            pong: pongV3,
+            camPortReachable: true
+        )
+        #expect(residueReport.isUnifiedApp == true)
+        #expect(residueReport.installState == .unifiedReady)
+        #expect(residueReport.preferredLaunchTarget == .unified)
+        #expect(residueReport.hasLegacyStandaloneResidue == true)
+        #expect(residueReport.isUsingLegacyCompanionFallback == false)
+        // Legacy notification permission must NOT mask missing unified permission!
+        #expect(residueReport.notificationAccessGranted == false)
     }
 
     @Test func adbClient_localDaemonLivenessAndRecoveryKeepsADBDevicesWorking() {

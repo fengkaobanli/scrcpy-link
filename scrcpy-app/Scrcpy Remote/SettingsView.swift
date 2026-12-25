@@ -2796,6 +2796,15 @@ struct RemoteCameraSettingsView: View {
                 Toggle("前置摄像头默认水平镜像", isOn: $mirrorFront)
             }
 
+            Section(
+                header: Text(NSLocalizedString("Scrcpy Cam (Android Companion)", comment: "Unified Scrcpy Cam section header")),
+                footer: Text(NSLocalizedString("Android uses the single unified Scrcpy Cam v1.1.0+ app for Remote Camera, Haptics, and Companion services.", comment: "Remote camera settings unified app note"))
+            ) {
+                NavigationLink(destination: MultiWindowAndLauncherSettingsView()) {
+                    Label(NSLocalizedString("Inspect Scrcpy Cam & Companion Status", comment: "Link to unified status monitor"), systemImage: "stethoscope")
+                }
+            }
+
             Section {
                 Button("恢复默认设置") {
                     portText = "\(RemoteCameraHeader.defaultPort)"

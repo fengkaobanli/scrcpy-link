@@ -172,10 +172,12 @@ public enum CompanionHubEvent: Equatable {
 // MARK: - 2. Pure JSON-Lines Event Parser & Command Builder (Testable)
 
 public enum CompanionHubProtocolParser {
-    public static let notificationListenerComponent = "com.scrcpy.remote.companion/.CompanionNotificationListener"
+    public static let notificationListenerComponent = AndroidCompanionProtocol.unifiedNotificationListenerComponent
 
-    public static func buildAllowNotificationListenerShellCommand() -> String {
-        "cmd notification allow_listener \(notificationListenerComponent) 2>&1"
+    public static func buildAllowNotificationListenerShellCommand(
+        for target: AndroidCompanionProtocol.CompanionLaunchTarget = .unified
+    ) -> String {
+        AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: target)
     }
 
     public static func buildCommandLine(action: String, extras: [String: Any] = [:]) -> String {
@@ -599,35 +601,21 @@ public final class AndroidCompanionHubClient: ObservableObject {
         grantNotificationListenerAccessSilently()
     }
 
-    /// Attempts silent ADB grant (`cmd notification allow_listener ...`) so users don't have
-    /// to dig through Android Settings menus; falls back to opening Settings if OEM blocks it.
+    /// Attempts silent ADB grant (`cmd notification allow_listener ...`), prioritizing the unified
+    /// `Scrcpy Cam` component and falling back to legacy standalone companion only if unified v1.1.0+
+    /// is not installed; opens Android notification settings on failure when requested.
     public func grantNotificationListenerAccessSilently(openSettingsOnFailure: Bool = false) {
         let targetSerial = serial
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let listenPort = Int(ADBClient.shared().listenPort)
-            guard listenPort > 0,
-                  let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 4.0) else { return }
-            defer { sock.close() }
-            do {
-                try sock.switchTransport(serial: targetSerial)
-                try sock.sendADBRequest("shell:\(CompanionHubProtocolParser.buildAllowNotificationListenerShellCommand())")
-                var out = Data()
-                while let c = sock.readChunk(maxBytes: 2048) {
-                    out.append(c)
-                    if out.count > 8192 { break }
-                }
-                let text = String(decoding: out, as: UTF8.self).lowercased()
-                let looksBlocked = text.contains("securityexception") || text.contains("permission denial") || text.contains("not allowed")
-                if looksBlocked && openSettingsOnFailure {
-                    Task { @MainActor [weak self] in
-                        self?.openNotificationListenerSettings()
-                    }
-                }
-            } catch {
-                if openSettingsOnFailure {
-                    Task { @MainActor [weak self] in
-                        self?.openNotificationListenerSettings()
-                    }
+            guard listenPort > 0 else { return }
+            let granted = AndroidCompanionBridge.shared.grantNotificationListenerPermission(
+                serial: targetSerial,
+                listenPort: listenPort
+            )
+            if !granted && openSettingsOnFailure {
+                Task { @MainActor [weak self] in
+                    self?.openNotificationListenerSettings()
                 }
             }
         }
