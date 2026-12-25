@@ -1517,9 +1517,19 @@ struct NativeMultiWindowVirtualAppTests {
         ).isEmpty)
 
         #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("java.lang.SecurityException: Permission Denial via SafeActivityOptions") == true)
-        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("Could not invoke method") == true)
+        // Generic reflection logs without launch context must NOT false-positive as app launch failure
+        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("Could not invoke method") == false)
+        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("Could not invoke method setClipboard") == false)
+        // Reflection logs WITH explicit activity/app-launch context MUST still trigger detection
+        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("Could not invoke method startActivityAsUser on ActivityManager") == true)
+        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("Could not invoke method for start_app on display 7") == true)
         #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("No known display id for start_app") == true)
         #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("New display: 1920x1080/240 (id=7)") == false)
+
+        // Android < 17 server log warning suppresses desktop mode false alarms
+        #expect(NativeVirtualAppSession.serverLogIndicatesDesktopModeUnsupported("[server] WARN: Virtual display desktop mode is not supported before Android 17, ignored") == true)
+        #expect(NativeVirtualAppSession.serverLogIndicatesDesktopModeUnsupported("[server] WARN: desktop mode not supported and ignored") == true)
+        #expect(NativeVirtualAppSession.serverLogIndicatesDesktopModeUnsupported("[server] INFO: New display: 1920x1080/240 (id=7)") == false)
 
         #expect(NativeVirtualAppSession.shellOutputIndicatesAMStartFailure("Error type 3\nError: Activity class does not exist.") == true)
         #expect(NativeVirtualAppSession.shellOutputIndicatesAMStartFailure("Warning: Activity not started, intent has been delivered to currently running top-most instance.") == false)
@@ -1533,5 +1543,227 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(NativeVirtualAppSession.shouldFallbackFromDesktopMode(
             desktopModeActive: false, hasTargetPackage: true, launchErrorObserved: true, taskVisibleOnVirtualDisplay: false
         ) == false)
+    }
+
+    // MARK: - Android 17+ Desktop Mode Advisor, Persistence & Fallback Logic Tests
+
+    @Test func desktopModeCompatibilityAdvisor_parsesOSVersionsAndEvaluatesAllLevels() {
+        // 1. OS version parsing across common getprop / beta / API strings
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "14") == 14)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "15") == 15)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "16") == 16)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "17") == 17)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "17.0") == 17)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "17 Beta") == 17)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "Android 17 Beta 2") == 17)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "API 37") == 17)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: nil) == nil)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "") == nil)
+        #expect(DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(from: "unknown") == nil)
+
+        // 2. Android < 17 -> unsupportedOS (even if a stale blocked record existed)
+        let staleBlocked = DesktopModeBlockedRecord(blockedAt: Date(), reason: "SafeActivityOptions")
+        let android15ColorOS = DesktopModeCompatibilityAdvisor.evaluate(
+            osVersion: "15",
+            manufacturer: "OnePlus",
+            model: "PKX110",
+            marketName: "OnePlus 13T",
+            blockedRecord: staleBlocked
+        )
+        #expect(android15ColorOS.level == .unsupportedOS)
+        #expect(android15ColorOS.androidMajorVersion == 15)
+        #expect(android15ColorOS.oemFamily == .colorOS)
+        #expect(android15ColorOS.shouldSkipDesktopModeAtRuntime == true)
+        #expect(!android15ColorOS.impacts.isEmpty)
+
+        let android16Pixel = DesktopModeCompatibilityAdvisor.evaluate(
+            osVersion: "16",
+            manufacturer: "Google",
+            model: "Pixel 9 Pro",
+            blockedRecord: nil
+        )
+        #expect(android16Pixel.level == .unsupportedOS)
+        #expect(android16Pixel.shouldSkipDesktopModeAtRuntime == true)
+
+        // 3. Android 17+ on restrictive Chinese OEM ROMs -> cautionOEM
+        let android17ColorOS = DesktopModeCompatibilityAdvisor.evaluate(
+            osVersion: "17",
+            manufacturer: "OPPO",
+            model: "Find X9",
+            blockedRecord: nil
+        )
+        #expect(android17ColorOS.level == .cautionOEM)
+        #expect(android17ColorOS.oemFamily == .colorOS)
+        #expect(android17ColorOS.shouldSkipDesktopModeAtRuntime == false)
+
+        let android17HyperOS = DesktopModeCompatibilityAdvisor.evaluate(
+            osVersion: "17 Beta",
+            manufacturer: "Xiaomi",
+            model: "25010PN30C",
+            marketName: "Xiaomi 15 Ultra",
+            blockedRecord: nil
+        )
+        #expect(android17HyperOS.level == .cautionOEM)
+        #expect(android17HyperOS.oemFamily == .hyperOS)
+
+        let android17OriginOS = DesktopModeCompatibilityAdvisor.evaluate(
+            osVersion: "17.0",
+            manufacturer: "vivo",
+            model: "iQOO 13",
+            blockedRecord: nil
+        )
+        #expect(android17OriginOS.level == .cautionOEM)
+        #expect(android17OriginOS.oemFamily == .originOS)
+
+        let android17MagicOS = DesktopModeCompatibilityAdvisor.evaluate(
+            osVersion: "17",
+            manufacturer: "HONOR",
+            model: "Magic7 Pro",
+            blockedRecord: nil
+        )
+        #expect(android17MagicOS.level == .cautionOEM)
+        #expect(android17MagicOS.oemFamily == .magicOS)
+
+        // 4. Android 17+ on Pixel / AOSP -> recommended
+        let android17Pixel = DesktopModeCompatibilityAdvisor.evaluate(
+            osVersion: "17",
+            manufacturer: "Google",
+            model: "Pixel 10 Pro",
+            blockedRecord: nil
+        )
+        #expect(android17Pixel.level == .recommended)
+        #expect(android17Pixel.oemFamily == .aospPixel)
+        #expect(android17Pixel.shouldSkipDesktopModeAtRuntime == false)
+        #expect(android17Pixel.impacts.contains { $0.isPositive })
+
+        // 5. Previously blocked on Android 17+ (or unknown OS) -> blockedOnDevice
+        let android17Blocked = DesktopModeCompatibilityAdvisor.evaluate(
+            osVersion: "17",
+            manufacturer: "OnePlus",
+            model: "OnePlus 13T",
+            blockedRecord: staleBlocked
+        )
+        #expect(android17Blocked.level == .blockedOnDevice)
+        #expect(android17Blocked.isBlockedRecordActive == true)
+        #expect(android17Blocked.shouldSkipDesktopModeAtRuntime == true)
+
+        // 6. Unknown OS version & not blocked -> unknownOS
+        let unknownDevice = DesktopModeCompatibilityAdvisor.evaluate(
+            identity: nil,
+            blockedRecord: nil
+        )
+        #expect(unknownDevice.level == .unknownOS)
+        #expect(unknownDevice.androidMajorVersion == nil)
+        #expect(unknownDevice.shouldSkipDesktopModeAtRuntime == false)
+    }
+
+    @Test func desktopModeLaunchFlags_blocklistPersistence_andSecondaryDecorationsFallback() {
+        // 1. Android < 17 strictly skips vd_desktop_mode=true even when user enabled the toggle
+        let below17 = NativeVirtualAppSession.resolveVirtualDisplayCompatFlags(
+            requestedSystemDecorations: true,
+            requestedDesktopMode: true,
+            forceDisableDesktopModeForSession: false,
+            knownAndroidMajorVersion: 16,
+            isDevicePreviouslyBlocked: false
+        )
+        #expect(below17.sendSystemDecorations == true)
+        #expect(below17.sendDesktopMode == false)
+        #expect(below17.skipReason == "android_below_17")
+
+        // 2. Previously blocked device silently launches in compatible mode
+        let blocked = NativeVirtualAppSession.resolveVirtualDisplayCompatFlags(
+            requestedSystemDecorations: true,
+            requestedDesktopMode: true,
+            forceDisableDesktopModeForSession: false,
+            knownAndroidMajorVersion: 17,
+            isDevicePreviouslyBlocked: true
+        )
+        #expect(blocked.sendSystemDecorations == true)
+        #expect(blocked.sendDesktopMode == false)
+        #expect(blocked.skipReason == "device_previously_blocked")
+
+        // 3. Android 17+ clean device sends both flags
+        let clean17 = NativeVirtualAppSession.resolveVirtualDisplayCompatFlags(
+            requestedSystemDecorations: true,
+            requestedDesktopMode: true,
+            forceDisableDesktopModeForSession: false,
+            knownAndroidMajorVersion: 17,
+            isDevicePreviouslyBlocked: false
+        )
+        #expect(clean17.sendSystemDecorations == true)
+        #expect(clean17.sendDesktopMode == true)
+        #expect(clean17.skipReason == nil)
+
+        // 4. Secondary fallback disables vd_system_decorations too when OEM ROM blocks decorated display
+        let secondaryDecision = NativeVirtualAppSession.resolveVirtualDisplayCompatFlags(
+            requestedSystemDecorations: true,
+            requestedDesktopMode: true,
+            forceDisableDesktopModeForSession: true,
+            forceDisableSystemDecorationsForSession: true,
+            knownAndroidMajorVersion: 17,
+            isDevicePreviouslyBlocked: true
+        )
+        #expect(secondaryDecision.sendSystemDecorations == false)
+        #expect(secondaryDecision.sendDesktopMode == false)
+
+        #expect(NativeVirtualAppSession.shouldFallbackFromSystemDecorations(
+            desktopModeFallbackAlreadyTriggered: true,
+            systemDecorationsActive: true,
+            decorationsFallbackAlreadyTriggered: false,
+            hasTargetPackage: true
+        ) == true)
+        #expect(NativeVirtualAppSession.shouldFallbackFromSystemDecorations(
+            desktopModeFallbackAlreadyTriggered: false,
+            systemDecorationsActive: true,
+            decorationsFallbackAlreadyTriggered: false,
+            hasTargetPackage: true
+        ) == false)
+        #expect(NativeVirtualAppSession.shouldFallbackFromSystemDecorations(
+            desktopModeFallbackAlreadyTriggered: true,
+            systemDecorationsActive: true,
+            decorationsFallbackAlreadyTriggered: true,
+            hasTargetPackage: true
+        ) == false)
+
+        // 5. Slow cold-start activity visibility helper recognizes mResumedActivity on the target display
+        let resumedDump = """
+        Display #11 (activities from top to bottom):
+          mResumedActivity: ActivityRecord{abc123 u0 com.tencent.mm/.ui.LauncherUI}
+        """
+        #expect(VirtualDisplayShellControlBuilder.hasVisibleActivity(forPackage: "com.tencent.mm", displayId: "11", fromActivitiesDump: resumedDump) == true)
+        #expect(VirtualDisplayShellControlBuilder.hasVisibleActivity(forPackage: "com.tencent.mm", displayId: "7", fromActivitiesDump: resumedDump) == false)
+
+        // 6. Per-device blocklist persistence, clear, and auto-reset on toggling vdDesktopMode back ON
+        let suiteName = "com.scrcpy.test.desktopblock.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        let store = MultiWindowPreferencesStore(userDefaults: ud)
+        let keyA = MultiWindowPreferencesStore.normalizedDesktopModeDeviceKey(canonicalDeviceKey: "serial:ABC123", sessionID: nil, host: nil)
+        let keyB = MultiWindowPreferencesStore.normalizedDesktopModeDeviceKey(canonicalDeviceKey: nil, sessionID: UUID(), host: "192.168.1.50")
+        #expect(keyA == "serial:abc123")
+        #expect(keyB?.hasPrefix("session:") == true)
+
+        store.recordDesktopModeBlocked(forDeviceKey: keyA, reason: "SafeActivityOptions blocked", osVersion: "17")
+        store.recordDesktopModeBlocked(forDeviceKey: keyB, reason: "SecurityException", osVersion: "17")
+        #expect(store.isDesktopModeBlocked(forDeviceKey: keyA) == true)
+        #expect(store.isDesktopModeBlocked(forDeviceKey: keyB) == true)
+
+        // Verify disk persistence across fresh store instance
+        let reloaded = MultiWindowPreferencesStore(userDefaults: ud)
+        #expect(reloaded.isDesktopModeBlocked(forDeviceKey: keyA) == true)
+        #expect(reloaded.desktopModeBlockedRecord(forDeviceKey: keyA)?.reason == "SafeActivityOptions blocked")
+
+        // Single-device clear only clears keyA
+        reloaded.clearDesktopModeBlocked(forDeviceKey: keyA)
+        #expect(reloaded.isDesktopModeBlocked(forDeviceKey: keyA) == false)
+        #expect(reloaded.isDesktopModeBlocked(forDeviceKey: keyB) == true)
+
+        // Toggling vdDesktopMode OFF -> ON automatically clears remaining block records for fresh retry
+        reloaded.vdSystemDecorations = true
+        reloaded.vdDesktopMode = false
+        reloaded.vdDesktopMode = true
+        #expect(reloaded.isDesktopModeBlocked(forDeviceKey: keyB) == false)
+        #expect(reloaded.desktopModeBlockedDevices.isEmpty)
     }
 }

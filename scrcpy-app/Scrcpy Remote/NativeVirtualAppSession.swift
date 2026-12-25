@@ -851,6 +851,38 @@ public enum VirtualDisplayShellControlBuilder {
         return nil
     }
 
+    /// Checks whether `packageName` appears as an active/resumed/visible activity inside `displayId`'s dump section,
+    /// even if its task record is still initializing during a slow cold start.
+    public static func hasVisibleActivity(
+        forPackage packageName: String,
+        displayId: String,
+        fromActivitiesDump dump: String
+    ) -> Bool {
+        if parseTaskID(forPackage: packageName, displayId: displayId, fromActivitiesDump: dump) != nil {
+            return true
+        }
+        let safeDisplay = displayId.filter(\.isNumber)
+        let safePkg = packageName.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }
+        guard !safeDisplay.isEmpty, !safePkg.isEmpty else { return false }
+        guard let section = activitiesByDisplay(fromActivitiesDump: dump)[safeDisplay], !section.isEmpty else {
+            return false
+        }
+        let lowerSection = section.lowercased()
+        let lowerPkg = safePkg.lowercased()
+        let activeMarkers = [
+            "mresumedactivity:",
+            "topresumedactivity=",
+            "resumedactivity:",
+            "activityrecord{"
+        ]
+        for line in lowerSection.components(separatedBy: .newlines) {
+            if line.contains(lowerPkg) && activeMarkers.contains(where: { line.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func buildMoveTaskToDisplayCommand(taskId: String, displayId: String) -> String {
         let safeTask = taskId.filter(\.isNumber)
         let safeDisp = displayId.filter(\.isNumber)
@@ -1219,6 +1251,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
     private var isWindowBackgrounded: Bool = false
     private var attachedSceneSessionID: String? = nil
+    private weak var attachedHostWindow: UIWindow? = nil
 
     public func attachSceneSessionID(_ persistentID: String?) {
         guard let persistentID, !persistentID.isEmpty else { return }
@@ -1227,6 +1260,32 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             windowInstanceID: id,
             sceneSessionID: persistentID
         )
+    }
+
+    public func attachHostWindow(_ window: UIWindow?) {
+        guard let window else { return }
+        attachedHostWindow = window
+    }
+
+    private func resolveHostWindow() -> UIWindow? {
+        if let win = attachedHostWindow,
+           win.windowScene?.activationState != .unattached {
+            return win
+        }
+        if let sceneID = attachedSceneSessionID,
+           let ws = MultiWindowSceneCoordinator.shared.windowScene(for: sceneID) {
+            if let key = ws.windows.first(where: { $0.isKeyWindow && !$0.isHidden }) {
+                return key
+            }
+            if let visible = ws.windows.first(where: { !$0.isHidden }) {
+                return visible
+            }
+        }
+        if let dpiWin = lastDPIOverlayWindow,
+           dpiWin.windowScene?.activationState != .unattached {
+            return dpiWin
+        }
+        return nil
     }
 
     public func handleSceneEnteredBackground() {
@@ -1352,11 +1411,37 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: longEdge)
         )
         let maxFPSCopy = maxFPS
-        let effectiveDesktopMode = prefs.vdDesktopMode && !forceDisableDesktopModeForSession
-        activeSessionDesktopMode = effectiveDesktopMode
+        let savedSessionForCompat = SessionManager.shared.getSession(id: payloadCopy.sessionID)
+        let resolvedDeviceKey = MultiWindowPreferencesStore.normalizedDesktopModeDeviceKey(
+            canonicalDeviceKey: savedSessionForCompat?.effectiveCanonicalDeviceKey,
+            sessionID: payloadCopy.sessionID,
+            host: payloadCopy.host
+        )
+        desktopModeDeviceKey = resolvedDeviceKey
+        desktopModeDeviceOSVersion = savedSessionForCompat?.deviceIdentity?.osVersion
+        let knownAndroidMajor = DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(
+            from: desktopModeDeviceOSVersion
+        )
+        let isPreviouslyBlocked = prefs.isDesktopModeBlocked(forDeviceKey: resolvedDeviceKey)
+        let compatDecision = Self.resolveVirtualDisplayCompatFlags(
+            requestedSystemDecorations: prefs.vdSystemDecorations,
+            requestedDesktopMode: prefs.vdDesktopMode,
+            forceDisableDesktopModeForSession: forceDisableDesktopModeForSession,
+            forceDisableSystemDecorationsForSession: forceDisableSystemDecorationsForSession,
+            knownAndroidMajorVersion: knownAndroidMajor,
+            isDevicePreviouslyBlocked: isPreviouslyBlocked
+        )
+        if let skipReason = compatDecision.skipReason {
+            NSLog("[NativeVirtualAppSession] Skipping vd_desktop_mode=true (reason=%@, androidMajor=%@, deviceKey=%@)",
+                  skipReason,
+                  knownAndroidMajor.map(String.init) ?? "unknown",
+                  resolvedDeviceKey ?? "nil")
+        }
+        activeSessionSystemDecorations = compatDecision.sendSystemDecorations
+        activeSessionDesktopMode = compatDecision.sendDesktopMode
         let compatSnapshot = VirtualDisplayCompatSnapshot(
-            vdSystemDecorations: prefs.vdSystemDecorations,
-            vdDesktopMode: effectiveDesktopMode,
+            vdSystemDecorations: compatDecision.sendSystemDecorations,
+            vdDesktopMode: compatDecision.sendDesktopMode,
             flexDisplay: prefs.vdFlexDisplayEnabled,
             ignoreVideoEncoderConstraints: prefs.vdIgnoreEncoderConstraints,
             vdDestroyContent: prefs.vdDestroyContentOnClose
@@ -1696,6 +1781,14 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
                     self.recordServerLogLine(trimmed)
+                    if Self.serverLogIndicatesDesktopModeUnsupported(trimmed) {
+                        NSLog("[NativeVirtualAppSession] Server reported desktop mode unsupported on this Android version; suppressing desktop mode checks: %@", trimmed)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isGenerationActive(generation) else { return }
+                            self.handleServerReportedDesktopModeUnsupported()
+                        }
+                        continue
+                    }
                     if Self.serverLogIndicatesAppLaunchFailure(trimmed) {
                         NSLog("[NativeVirtualAppSession] App launch error from server log: %@", trimmed)
                         Task { @MainActor [weak self] in
@@ -1993,26 +2086,112 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
     private var pendingClonedAppLaunch: (packageName: String, userId: Int, activity: String?, forceStop: Bool)? = nil
     private var forceDisableDesktopModeForSession = false
+    private var forceDisableSystemDecorationsForSession = false
+    private var activeSessionSystemDecorations = false
     private var activeSessionDesktopMode = false
     private var desktopModeFallbackTriggered = false
+    private var compatDecorationsFallbackTriggered = false
     private var desktopModeFallbackAttemptedForPkg: String? = nil
+    private var desktopModeDeviceKey: String? = nil
+    private var desktopModeDeviceOSVersion: String? = nil
     private var appLaunchVerifyWorkItem: DispatchWorkItem? = nil
+
+    public struct DesktopModeLaunchDecision: Equatable {
+        public let sendSystemDecorations: Bool
+        public let sendDesktopMode: Bool
+        public let skipReason: String?
+
+        public init(sendSystemDecorations: Bool, sendDesktopMode: Bool, skipReason: String?) {
+            self.sendSystemDecorations = sendSystemDecorations
+            self.sendDesktopMode = sendDesktopMode
+            self.skipReason = skipReason
+        }
+    }
+
+    nonisolated public static func resolveVirtualDisplayCompatFlags(
+        requestedSystemDecorations: Bool,
+        requestedDesktopMode: Bool,
+        forceDisableDesktopModeForSession: Bool,
+        forceDisableSystemDecorationsForSession: Bool = false,
+        knownAndroidMajorVersion: Int?,
+        isDevicePreviouslyBlocked: Bool
+    ) -> DesktopModeLaunchDecision {
+        let effectiveSystemDecorations = requestedSystemDecorations && !forceDisableSystemDecorationsForSession
+        guard effectiveSystemDecorations, requestedDesktopMode else {
+            return DesktopModeLaunchDecision(
+                sendSystemDecorations: effectiveSystemDecorations,
+                sendDesktopMode: false,
+                skipReason: nil
+            )
+        }
+        if forceDisableDesktopModeForSession {
+            return DesktopModeLaunchDecision(
+                sendSystemDecorations: true,
+                sendDesktopMode: false,
+                skipReason: "session_fallback"
+            )
+        }
+        if let major = knownAndroidMajorVersion,
+           major < DesktopModeCompatibilityAdvisor.minimumSupportedAndroidMajorVersion {
+            return DesktopModeLaunchDecision(
+                sendSystemDecorations: true,
+                sendDesktopMode: false,
+                skipReason: "android_below_17"
+            )
+        }
+        if isDevicePreviouslyBlocked {
+            return DesktopModeLaunchDecision(
+                sendSystemDecorations: true,
+                sendDesktopMode: false,
+                skipReason: "device_previously_blocked"
+            )
+        }
+        return DesktopModeLaunchDecision(
+            sendSystemDecorations: true,
+            sendDesktopMode: true,
+            skipReason: nil
+        )
+    }
 
     nonisolated public static func shellSingleQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    nonisolated public static func serverLogIndicatesDesktopModeUnsupported(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        return lower.contains("virtual display desktop mode is not supported before android 17")
+            || (lower.contains("desktop mode") && lower.contains("not supported") && lower.contains("ignored"))
+    }
+
     nonisolated public static func serverLogIndicatesAppLaunchFailure(_ line: String) -> Bool {
         let lower = line.lowercased()
-        let markers = [
+        let directMarkers = [
             "securityexception",
             "safeactivityoptions",
-            "could not invoke method",
             "no known display id",
             "no app found",
-            "cannot create launch intent"
+            "cannot create launch intent",
+            "could not start app",
+            "failed to start app"
         ]
-        return markers.contains { lower.contains($0) }
+        if directMarkers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // Only treat reflection errors (`could not invoke method`) as app launch failures
+        // when the log line explicitly references app launch / activity / display context.
+        if lower.contains("could not invoke method") {
+            let launchContextMarkers = [
+                "startactivity",
+                "start_app",
+                "activitymanager",
+                "activitytaskmanager",
+                "launch",
+                "display",
+                "safeactivityoptions"
+            ]
+            return launchContextMarkers.contains(where: { lower.contains($0) })
+        }
+        return false
     }
 
     nonisolated public static func shellOutputIndicatesAMStartFailure(_ output: String) -> Bool {
@@ -2044,6 +2223,25 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     ) -> Bool {
         guard desktopModeActive, hasTargetPackage else { return false }
         return launchErrorObserved || !taskVisibleOnVirtualDisplay
+    }
+
+    nonisolated public static func shouldFallbackFromSystemDecorations(
+        desktopModeFallbackAlreadyTriggered: Bool,
+        systemDecorationsActive: Bool,
+        decorationsFallbackAlreadyTriggered: Bool,
+        hasTargetPackage: Bool
+    ) -> Bool {
+        desktopModeFallbackAlreadyTriggered
+            && systemDecorationsActive
+            && !decorationsFallbackAlreadyTriggered
+            && hasTargetPackage
+    }
+
+    private func handleServerReportedDesktopModeUnsupported() {
+        activeSessionDesktopMode = false
+        forceDisableDesktopModeForSession = true
+        appLaunchVerifyWorkItem?.cancel()
+        appLaunchVerifyWorkItem = nil
     }
 
     private func launchInitialAppIfNeeded() {
@@ -2113,6 +2311,16 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             return
         }
 
+        if Self.shouldFallbackFromSystemDecorations(
+            desktopModeFallbackAlreadyTriggered: desktopModeFallbackTriggered,
+            systemDecorationsActive: activeSessionSystemDecorations,
+            decorationsFallbackAlreadyTriggered: compatDecorationsFallbackTriggered,
+            hasTargetPackage: !pkg.isEmpty
+        ) {
+            fallbackOutOfSystemDecorationsAndRestart(packageName: pkg, reason: reason)
+            return
+        }
+
         // Non-desktop-mode fallback: attempt direct `am start --display <vdId>` once per package.
         guard desktopModeFallbackAttemptedForPkg != pkg else { return }
         desktopModeFallbackAttemptedForPkg = pkg
@@ -2158,11 +2366,13 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let serial = resolvedSerial
         let listenPort = Int(ADBClient.shared().listenPort)
         guard !serial.isEmpty, listenPort > 0 else { return }
+        let framesAtStart = runtimeState.currentDecodedFrameCount()
 
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.isGenerationActive(generation), self.activeSessionDesktopMode else { return }
             let knownVD = self.virtualDisplayId
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
                 let vdId: String?
                 if let knownVD, VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(knownVD) {
                     vdId = knownVD
@@ -2173,9 +2383,18 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     return
                 }
                 let dump = Self.runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys activity activities 2>/dev/null", timeoutSeconds: 5.0)
-                let taskOnVD = VirtualDisplayShellControlBuilder.parseTaskID(forPackage: packageName, displayId: vdId, fromActivitiesDump: dump) != nil
-                if taskOnVD {
+                if VirtualDisplayShellControlBuilder.hasVisibleActivity(forPackage: packageName, displayId: vdId, fromActivitiesDump: dump) {
                     return
+                }
+
+                // Give slow cold-starting apps that are already rendering frames a brief grace period before retrying.
+                let framesNow = self.runtimeState.currentDecodedFrameCount()
+                if framesNow > framesAtStart + 3 {
+                    usleep(600_000)
+                    let graceDump = Self.runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys activity activities 2>/dev/null", timeoutSeconds: 5.0)
+                    if VirtualDisplayShellControlBuilder.hasVisibleActivity(forPackage: packageName, displayId: vdId, fromActivitiesDump: graceDump) {
+                        return
+                    }
                 }
 
                 // Step 1: retry via explicit shell `am start --user <uid> --display <vdId>` (no force-stop)
@@ -2189,9 +2408,9 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 let amOut = amCmd.isEmpty ? "Error: invalid displayId" : Self.runShellOutput(serial: serial, listenPort: listenPort, command: amCmd, timeoutSeconds: 6.0)
                 let amFailed = Self.shellOutputIndicatesAMStartFailure(amOut)
                 if !amFailed {
-                    usleep(900_000)
+                    usleep(1_200_000)
                     let dump2 = Self.runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys activity activities 2>/dev/null", timeoutSeconds: 5.0)
-                    if VirtualDisplayShellControlBuilder.parseTaskID(forPackage: packageName, displayId: vdId, fromActivitiesDump: dump2) != nil {
+                    if VirtualDisplayShellControlBuilder.hasVisibleActivity(forPackage: packageName, displayId: vdId, fromActivitiesDump: dump2) {
                         return
                     }
                 }
@@ -2214,15 +2433,21 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             }
         }
         appLaunchVerifyWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
     }
 
     private func fallbackOutOfDesktopModeAndRestart(packageName: String, reason: String) {
         guard !desktopModeFallbackTriggered else { return }
         desktopModeFallbackTriggered = true
         forceDisableDesktopModeForSession = true
+        activeSessionDesktopMode = false
         appLaunchVerifyWorkItem?.cancel()
         appLaunchVerifyWorkItem = nil
+        MultiWindowPreferencesStore.shared.recordDesktopModeBlocked(
+            forDeviceKey: desktopModeDeviceKey,
+            reason: reason,
+            osVersion: desktopModeDeviceOSVersion
+        )
         NSLog("[NativeVirtualAppSession] Desktop mode blocked launching %@ (%@); falling back to vd_desktop_mode=false", packageName, reason)
         let viewport = lastViewportPoints
         let scale = lastViewportScale
@@ -2230,7 +2455,33 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             message: NSLocalizedString("Desktop Mode blocked launching this app; switching to compatible mode...", comment: "Desktop mode fallback toast"),
             systemImage: "arrow.triangle.2.circlepath",
             tint: .systemOrange,
-            in: nil
+            in: resolveHostWindow()
+        )
+        stop(silent: true, skipCachedProcessKill: true)
+        forceNoStopOnNextLaunch = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.state == .idle else { return }
+            self.start(initialViewportSizePoints: viewport, scale: scale)
+        }
+    }
+
+    private func fallbackOutOfSystemDecorationsAndRestart(packageName: String, reason: String) {
+        guard !compatDecorationsFallbackTriggered else { return }
+        compatDecorationsFallbackTriggered = true
+        forceDisableDesktopModeForSession = true
+        forceDisableSystemDecorationsForSession = true
+        activeSessionDesktopMode = false
+        activeSessionSystemDecorations = false
+        appLaunchVerifyWorkItem?.cancel()
+        appLaunchVerifyWorkItem = nil
+        NSLog("[NativeVirtualAppSession] OEM ROM also blocked launching %@ with vd_system_decorations=true (%@); falling back to pure compatible display", packageName, reason)
+        let viewport = lastViewportPoints
+        let scale = lastViewportScale
+        RemoteScreenshotController.showToast(
+            message: NSLocalizedString("System decorations also blocked app launch; switching to clean compatible display...", comment: "System decorations fallback toast"),
+            systemImage: "arrow.triangle.2.circlepath",
+            tint: .systemOrange,
+            in: resolveHostWindow()
         )
         stop(silent: true, skipCachedProcessKill: true)
         forceNoStopOnNextLaunch = true
@@ -2268,6 +2519,13 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     guard let self, self.isGenerationActive(gen) else { return }
                     if self.activeSessionDesktopMode && !self.desktopModeFallbackTriggered {
                         self.fallbackOutOfDesktopModeAndRestart(packageName: packageName, reason: out)
+                    } else if Self.shouldFallbackFromSystemDecorations(
+                        desktopModeFallbackAlreadyTriggered: self.desktopModeFallbackTriggered,
+                        systemDecorationsActive: self.activeSessionSystemDecorations,
+                        decorationsFallbackAlreadyTriggered: self.compatDecorationsFallbackTriggered,
+                        hasTargetPackage: !packageName.isEmpty
+                    ) {
+                        self.fallbackOutOfSystemDecorationsAndRestart(packageName: packageName, reason: out)
                     }
                 }
             }

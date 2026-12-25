@@ -306,6 +306,7 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         static let vdIgnoreEncoderConstraints = "settings.multiwindow.virtual_display.ignore_encoder_constraints"
         static let vdDestroyContentOnClose = "settings.multiwindow.virtual_display.destroy_content_on_close"
         static let vdResolutionCap = "settings.multiwindow.virtual_display.resolution_cap"
+        static let vdDesktopModeBlockedDevices = "settings.multiwindow.virtual_display.desktop_mode_blocked_devices"
         static let showLiveTelemetryInFloatingBar = "settings.multiwindow.floating.show_live_telemetry"
     }
 
@@ -379,7 +380,22 @@ public final class MultiWindowPreferencesStore: ObservableObject {
     }
 
     @Published public var vdDesktopMode: Bool {
-        didSet { defaults.set(vdDesktopMode, forKey: Keys.vdDesktopMode) }
+        didSet {
+            defaults.set(vdDesktopMode, forKey: Keys.vdDesktopMode)
+            if !oldValue && vdDesktopMode {
+                // Re-enabling desktop mode intentionally lets the user retry after adjusting Android Developer Options.
+                clearAllDesktopModeBlockedRecords()
+            }
+        }
+    }
+
+    /// Per-device persisted records of ROMs that blocked app launch under `vd_desktop_mode=true`.
+    @Published public private(set) var desktopModeBlockedDevices: [String: DesktopModeBlockedRecord] {
+        didSet {
+            if let encoded = try? JSONEncoder().encode(desktopModeBlockedDevices) {
+                defaults.set(encoded, forKey: Keys.vdDesktopModeBlockedDevices)
+            }
+        }
     }
 
     @Published public var vdFlexDisplayEnabled: Bool {
@@ -486,6 +502,12 @@ public final class MultiWindowPreferencesStore: ObservableObject {
             ? userDefaults.bool(forKey: Keys.vdDesktopMode)
             : false
         self.vdDesktopMode = storedSystemDecorations && storedDesktopMode
+        if let rawBlocked = userDefaults.data(forKey: Keys.vdDesktopModeBlockedDevices),
+           let decoded = try? JSONDecoder().decode([String: DesktopModeBlockedRecord].self, from: rawBlocked) {
+            self.desktopModeBlockedDevices = decoded
+        } else {
+            self.desktopModeBlockedDevices = [:]
+        }
         self.vdFlexDisplayEnabled = userDefaults.object(forKey: Keys.vdFlexDisplayEnabled) != nil
             ? userDefaults.bool(forKey: Keys.vdFlexDisplayEnabled)
             : true
@@ -626,5 +648,446 @@ public final class MultiWindowPreferencesStore: ObservableObject {
     public func saveFloatingPositionRatio(_ ratio: CGPoint) {
         defaults.set(Double(max(0.02, min(0.98, ratio.x))), forKey: Keys.floatingPosRatioX)
         defaults.set(Double(max(0.04, min(0.96, ratio.y))), forKey: Keys.floatingPosRatioY)
+    }
+
+    // MARK: - Per-Device Desktop Mode Blocklist Persistence
+
+    public static func normalizedDesktopModeDeviceKey(
+        canonicalDeviceKey: String?,
+        sessionID: UUID? = nil,
+        host: String? = nil
+    ) -> String? {
+        if let canonical = canonicalDeviceKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !canonical.isEmpty {
+            return canonical
+        }
+        if let sessionID {
+            return "session:\(sessionID.uuidString.lowercased())"
+        }
+        if let host = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !host.isEmpty {
+            return "host:\(host)"
+        }
+        return nil
+    }
+
+    public func desktopModeBlockedRecord(forDeviceKey key: String?) -> DesktopModeBlockedRecord? {
+        guard let normalized = key?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        return desktopModeBlockedDevices[normalized]
+    }
+
+    public func isDesktopModeBlocked(forDeviceKey key: String?) -> Bool {
+        desktopModeBlockedRecord(forDeviceKey: key) != nil
+    }
+
+    public func recordDesktopModeBlocked(
+        forDeviceKey key: String?,
+        reason: String,
+        osVersion: String? = nil,
+        date: Date = Date()
+    ) {
+        guard let normalized = key?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return
+        }
+        let compactReason = reason
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let clippedReason = compactReason.count > 180
+            ? String(compactReason.prefix(180)) + "…"
+            : compactReason
+        desktopModeBlockedDevices[normalized] = DesktopModeBlockedRecord(
+            blockedAt: date,
+            reason: clippedReason.isEmpty ? "SafeActivityOptions / ROM launch block" : clippedReason,
+            osVersion: osVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    public func clearDesktopModeBlocked(forDeviceKey key: String?) {
+        guard let normalized = key?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return
+        }
+        desktopModeBlockedDevices.removeValue(forKey: normalized)
+    }
+
+    public func clearAllDesktopModeBlockedRecords() {
+        guard !desktopModeBlockedDevices.isEmpty else { return }
+        desktopModeBlockedDevices.removeAll()
+    }
+}
+
+// MARK: - 4. Android 17+ Desktop Mode Compatibility Advisor
+
+public struct DesktopModeBlockedRecord: Codable, Equatable {
+    public let blockedAt: Date
+    public let reason: String
+    public let osVersion: String?
+
+    public init(blockedAt: Date, reason: String, osVersion: String? = nil) {
+        self.blockedAt = blockedAt
+        self.reason = reason
+        self.osVersion = osVersion
+    }
+}
+
+public enum DesktopModeOEMFamily: String, Equatable, CaseIterable {
+    case colorOS = "coloros"
+    case hyperOS = "hyperos"
+    case originOS = "originos"
+    case magicOS = "magicos"
+    case otherRestrictiveOEM = "other_restrictive_oem"
+    case oneUI = "oneui"
+    case aospPixel = "aosp_pixel"
+    case other = "other"
+
+    public var isRestrictiveCustomROM: Bool {
+        switch self {
+        case .colorOS, .hyperOS, .originOS, .magicOS, .otherRestrictiveOEM:
+            return true
+        case .oneUI, .aospPixel, .other:
+            return false
+        }
+    }
+
+    public var localizedDisplayName: String {
+        switch self {
+        case .colorOS:
+            return NSLocalizedString("OPPO / OnePlus / Realme (ColorOS)", comment: "OEM ROM family: ColorOS")
+        case .hyperOS:
+            return NSLocalizedString("Xiaomi / Redmi / POCO (HyperOS / MIUI)", comment: "OEM ROM family: HyperOS")
+        case .originOS:
+            return NSLocalizedString("vivo / iQOO (OriginOS)", comment: "OEM ROM family: OriginOS")
+        case .magicOS:
+            return NSLocalizedString("Honor / Huawei (MagicOS / HarmonyOS)", comment: "OEM ROM family: MagicOS")
+        case .otherRestrictiveOEM:
+            return NSLocalizedString("Custom Android ROM", comment: "OEM ROM family: Other restrictive custom ROM")
+        case .oneUI:
+            return NSLocalizedString("Samsung (One UI)", comment: "OEM ROM family: One UI")
+        case .aospPixel:
+            return NSLocalizedString("Google Pixel / AOSP", comment: "OEM ROM family: Pixel / AOSP")
+        case .other:
+            return NSLocalizedString("Android Device", comment: "OEM ROM family: Other")
+        }
+    }
+}
+
+public enum DesktopModeRecommendationLevel: String, Equatable {
+    case unsupportedOS
+    case blockedOnDevice
+    case cautionOEM
+    case recommended
+    case unknownOS
+
+    public var shouldSkipDesktopModeAtRuntime: Bool {
+        switch self {
+        case .unsupportedOS, .blockedOnDevice:
+            return true
+        case .cautionOEM, .recommended, .unknownOS:
+            return false
+        }
+    }
+}
+
+public struct DesktopModeImpactItem: Identifiable, Equatable {
+    public let id: String
+    public let isPositive: Bool
+    public let text: String
+
+    public init(id: String, isPositive: Bool, text: String) {
+        self.id = id
+        self.isPositive = isPositive
+        self.text = text
+    }
+}
+
+public struct DesktopModeAdvice: Equatable {
+    public let level: DesktopModeRecommendationLevel
+    public let androidMajorVersion: Int?
+    public let oemFamily: DesktopModeOEMFamily
+    public let badgeTitle: String
+    public let summary: String
+    public let impacts: [DesktopModeImpactItem]
+    public let blockedRecord: DesktopModeBlockedRecord?
+
+    public var isBlockedRecordActive: Bool {
+        blockedRecord != nil
+    }
+
+    public var shouldSkipDesktopModeAtRuntime: Bool {
+        level.shouldSkipDesktopModeAtRuntime
+    }
+}
+
+public enum DesktopModeCompatibilityAdvisor {
+    public static let minimumSupportedAndroidMajorVersion = 17
+
+    /// Extracts the major Android OS version number from values such as:
+    /// `"14"`, `"15"`, `"16"`, `"17"`, `"17.0"`, `"17.1.2"`, `"17 Beta"`, `"Android 17"`, `"Android 16 QPR1"`.
+    public static func parseAndroidMajorVersion(from rawOSVersion: String?) -> Int? {
+        guard let raw = rawOSVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower == "unknown" || lower == "n/a" || lower == "null" {
+            return nil
+        }
+
+        // First handle explicit API / SDK strings if present (e.g. "API 37" -> Android 17).
+        if let apiRegex = try? NSRegularExpression(pattern: #"\b(?:api|sdk)\s*[:=]?\s*(\d{2})\b"#, options: .caseInsensitive),
+           let match = apiRegex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+           let range = Range(match.range(at: 1), in: raw),
+           let apiLevel = Int(raw[range]),
+           apiLevel >= 30 {
+            return apiLevel - 20
+        }
+
+        // Extract the leading Android version number (e.g. "17", "17.0", "17 Beta 2", "Android 16").
+        let pattern = #"(?:^|android\s*)(\d{1,2})(?:\.\d+|\b)"#
+        if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+           let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+           let range = Range(match.range(at: 1), in: raw),
+           let major = Int(raw[range]),
+           (5...40).contains(major) {
+            return major
+        }
+        return nil
+    }
+
+    /// Identifies the Android OEM ROM family from device metadata.
+    public static func detectOEMFamily(
+        manufacturer: String?,
+        brand: String? = nil,
+        model: String? = nil,
+        marketName: String? = nil
+    ) -> DesktopModeOEMFamily {
+        let combined = [manufacturer, brand, model, marketName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !combined.isEmpty else { return .other }
+
+        let colorOSKeywords = ["oppo", "oneplus", "realme", "oplus", "coloros", "oxygenos", "一加", "真我"]
+        if colorOSKeywords.contains(where: { combined.contains($0) }) {
+            return .colorOS
+        }
+
+        let hyperOSKeywords = ["xiaomi", "redmi", "poco", "blackshark", "miui", "hyperos", "小米", "红米"]
+        if hyperOSKeywords.contains(where: { combined.contains($0) }) {
+            return .hyperOS
+        }
+
+        let originOSKeywords = ["vivo", "iqoo", "originos", "funtouch"]
+        if originOSKeywords.contains(where: { combined.contains($0) }) {
+            return .originOS
+        }
+
+        let magicOSKeywords = ["honor", "huawei", "magicos", "harmonyos", "emui", "荣耀", "华为"]
+        if magicOSKeywords.contains(where: { combined.contains($0) }) {
+            return .magicOS
+        }
+
+        let samsungKeywords = ["samsung", "galaxy", "one ui", "oneui", "三星"]
+        if samsungKeywords.contains(where: { combined.contains($0) }) {
+            return .oneUI
+        }
+
+        let aospKeywords = ["google", "pixel", "aosp", "nothing", "sony", "motorola", "fairphone"]
+        if aospKeywords.contains(where: { combined.contains($0) }) {
+            return .aospPixel
+        }
+
+        // Additional custom Chinese ROMs known for stricter background/window permission guards.
+        let extraRestrictive = ["meizu", "flyme", "nubia", "redmagic", "zte", "魅族", "努比亚"]
+        if extraRestrictive.contains(where: { combined.contains($0) }) {
+            return .otherRestrictiveOEM
+        }
+
+        return .other
+    }
+
+    public static func isKnownRestrictiveOEM(
+        manufacturer: String?,
+        brand: String? = nil,
+        model: String? = nil,
+        marketName: String? = nil
+    ) -> Bool {
+        detectOEMFamily(
+            manufacturer: manufacturer,
+            brand: brand,
+            model: model,
+            marketName: marketName
+        ).isRestrictiveCustomROM
+    }
+
+    public static func evaluate(
+        osVersion: String?,
+        manufacturer: String?,
+        brand: String? = nil,
+        model: String? = nil,
+        marketName: String? = nil,
+        blockedRecord: DesktopModeBlockedRecord?
+    ) -> DesktopModeAdvice {
+        let major = parseAndroidMajorVersion(from: osVersion)
+        let oemFamily = detectOEMFamily(
+            manufacturer: manufacturer,
+            brand: brand,
+            model: model,
+            marketName: marketName
+        )
+
+        // Case 1: Explicitly detected Android < 17 -> strictly unsupported regardless of stale cache.
+        if let major, major < minimumSupportedAndroidMajorVersion {
+            return DesktopModeAdvice(
+                level: .unsupportedOS,
+                androidMajorVersion: major,
+                oemFamily: oemFamily,
+                badgeTitle: String(
+                    format: NSLocalizedString("Not Recommended · Android %d Unsupported", comment: "Desktop mode badge: OS below 17"),
+                    major
+                ),
+                summary: String(
+                    format: NSLocalizedString("This device runs Android %d. Native desktop mode requires Android 17 (API 37) or later; standard virtual display mode is faster and cleaner here.", comment: "Desktop mode summary: OS below 17"),
+                    major
+                ),
+                impacts: [
+                    DesktopModeImpactItem(
+                        id: "unsupported_ignored",
+                        isPositive: false,
+                        text: NSLocalizedString("scrcpy-server v5.2 ignores vd_desktop_mode below Android 17, so turning it on grants no desktop window features.", comment: "Impact: ignored below Android 17")
+                    ),
+                    DesktopModeImpactItem(
+                        id: "unsupported_decor_space",
+                        isPositive: false,
+                        text: NSLocalizedString("Requires enabling System Decorations, which occupies screen area with top/bottom system bars for no benefit.", comment: "Impact: wastes space below Android 17")
+                    )
+                ],
+                blockedRecord: blockedRecord
+            )
+        }
+
+        // Case 2: This device previously hit a ROM launch block under desktop mode.
+        if let blockedRecord {
+            return DesktopModeAdvice(
+                level: .blockedOnDevice,
+                androidMajorVersion: major,
+                oemFamily: oemFamily,
+                badgeTitle: NSLocalizedString("Not Recommended · Blocked on This Device", comment: "Desktop mode badge: blocked on device"),
+                summary: NSLocalizedString("This device's ROM previously blocked direct app launches under Desktop Mode. Compatible mode is now used automatically to avoid repeated fallback restarts.", comment: "Desktop mode summary: blocked on device"),
+                impacts: [
+                    DesktopModeImpactItem(
+                        id: "blocked_rom_guard",
+                        isPositive: false,
+                        text: NSLocalizedString("SafeActivityOptions or OEM permission guards rejected launching apps in desktop mode, causing a 2–3s fallback restart each time.", comment: "Impact: ROM guard rejected launch")
+                    ),
+                    DesktopModeImpactItem(
+                        id: "blocked_auto_bypass",
+                        isPositive: true,
+                        text: NSLocalizedString("Auto-bypass is active for this device. After updating Android Developer Options and rebooting, tap \"Clear Block Record & Retest\" below.", comment: "Impact: auto bypass and retest")
+                    )
+                ],
+                blockedRecord: blockedRecord
+            )
+        }
+
+        // Case 3 & 4: Confirmed Android 17+
+        if let major, major >= minimumSupportedAndroidMajorVersion {
+            if oemFamily.isRestrictiveCustomROM {
+                return DesktopModeAdvice(
+                    level: .cautionOEM,
+                    androidMajorVersion: major,
+                    oemFamily: oemFamily,
+                    badgeTitle: String(
+                        format: NSLocalizedString("Use with Caution · Android %d (OEM Experimental)", comment: "Desktop mode badge: caution OEM Android 17+"),
+                        major
+                    ),
+                    summary: String(
+                        format: NSLocalizedString("Detected %@ on Android %d. Desktop mode is supported at the OS level, but custom OEM ROMs often enforce extra Developer Options permissions.", comment: "Desktop mode summary: caution OEM"),
+                        oemFamily.localizedDisplayName,
+                        major
+                    ),
+                    impacts: [
+                        DesktopModeImpactItem(
+                            id: "oem_positive_freeform",
+                            isPositive: true,
+                            text: NSLocalizedString("Enables native Android 17 freeform resizing, window title bars, and desktop content-mode switching.", comment: "Impact: positive freeform")
+                        ),
+                        DesktopModeImpactItem(
+                            id: "oem_risk_permissions",
+                            isPositive: false,
+                            text: NSLocalizedString("Usually requires \"USB Debugging (Security Settings)\", \"Disable Permission Monitoring\", and \"Enable Freeform Windows\" — otherwise launches trigger a 1–2s fallback restart.", comment: "Impact: OEM permission risk")
+                        )
+                    ],
+                    blockedRecord: nil
+                )
+            }
+
+            return DesktopModeAdvice(
+                level: .recommended,
+                androidMajorVersion: major,
+                oemFamily: oemFamily,
+                badgeTitle: String(
+                    format: NSLocalizedString("Supported · Android %d", comment: "Desktop mode badge: supported Android 17+"),
+                    major
+                ),
+                summary: String(
+                    format: NSLocalizedString("Detected Android %d. You can enable Desktop Mode on demand for native freeform windows and desktop window controls.", comment: "Desktop mode summary: supported"),
+                    major
+                ),
+                impacts: [
+                    DesktopModeImpactItem(
+                        id: "rec_positive_native",
+                        isPositive: true,
+                        text: NSLocalizedString("Unlocks native freeform resizing, system window title bars, and desktop multitasking interaction.", comment: "Impact: native freeform positive")
+                    ),
+                    DesktopModeImpactItem(
+                        id: "rec_cost_chrome",
+                        isPositive: false,
+                        text: NSLocalizedString("System decorations use a small portion of screen area, and a few portrait-locked or non-resizable apps will still fall back to compatible mode.", comment: "Impact: chrome cost")
+                    )
+                ],
+                blockedRecord: nil
+            )
+        }
+
+        // Case 5: OS version unknown / no device selected yet
+        return DesktopModeAdvice(
+            level: .unknownOS,
+            androidMajorVersion: nil,
+            oemFamily: oemFamily,
+            badgeTitle: NSLocalizedString("Requires Android 17+ · Off Recommended", comment: "Desktop mode badge: unknown OS"),
+            summary: NSLocalizedString("Android OS version has not been detected for this device yet. Connect once to detect the OS version before enabling Desktop Mode.", comment: "Desktop mode summary: unknown OS"),
+            impacts: [
+                DesktopModeImpactItem(
+                    id: "unknown_default_fast",
+                    isPositive: true,
+                    text: NSLocalizedString("Keeping this off guarantees the fastest window startup and maximum compatibility across all Android versions.", comment: "Impact: keep off fast and compatible")
+                ),
+                DesktopModeImpactItem(
+                    id: "unknown_requirement",
+                    isPositive: false,
+                    text: NSLocalizedString("Only Android 17 (API 37+) supports vd_desktop_mode; older versions ignore it while still rendering system bars.", comment: "Impact: Android 17 requirement")
+                )
+            ],
+            blockedRecord: nil
+        )
+    }
+
+    internal static func evaluate(
+        identity: DeviceIdentity?,
+        blockedRecord: DesktopModeBlockedRecord?
+    ) -> DesktopModeAdvice {
+        evaluate(
+            osVersion: identity?.osVersion,
+            manufacturer: identity?.resolvedManufacturer ?? identity?.manufacturer ?? identity?.rawManufacturer,
+            brand: identity?.brand,
+            model: identity?.model,
+            marketName: identity?.marketName,
+            blockedRecord: blockedRecord
+        )
     }
 }

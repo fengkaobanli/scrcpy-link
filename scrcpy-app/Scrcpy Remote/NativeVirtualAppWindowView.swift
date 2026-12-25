@@ -158,6 +158,7 @@ public struct NativeVirtualAppWindowView: View {
                         if hostWindow !== window {
                             hostWindow = window
                         }
+                        session.attachHostWindow(window)
                         if let sceneSessionID = window.windowScene?.session.persistentIdentifier {
                             session.attachSceneSessionID(sceneSessionID)
                         }
@@ -168,8 +169,11 @@ public struct NativeVirtualAppWindowView: View {
 
                 // Native hardware-decoded video layer + touch/scroll/keyboard surface
                 NativeVirtualAppDisplayRepresentable(session: session) { window in
-                    if let window, hostWindow !== window {
-                        hostWindow = window
+                    if let window {
+                        if hostWindow !== window {
+                            hostWindow = window
+                        }
+                        session.attachHostWindow(window)
                     }
                 }
                 .ignoresSafeArea()

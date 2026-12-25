@@ -27,6 +27,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
     @State private var ecosystemActionIsError: Bool = false
     @State private var showUninstallLegacyConfirm: Bool = false
     @State private var pendingUninstallSession: ScrcpySessionModel? = nil
+    @State private var showDesktopModeGuide: Bool = false
 
     private var isEcosystemBusy: Bool {
         isCheckingEcosystem || isStartingCompanion || isGrantingNotification || isUninstallingLegacy
@@ -34,6 +35,37 @@ public struct MultiWindowAndLauncherSettingsView: View {
 
     private var savedADBSessions: [ScrcpySessionModel] {
         SessionManager.shared.loadSessions().filter { $0.deviceType == .adb }
+    }
+
+    private var activeCompatibilityTargetSession: ScrcpySessionModel? {
+        let sessions = savedADBSessions
+        if let selected = selectedEcoSessionID,
+           let matched = sessions.first(where: { $0.id == selected }) {
+            return matched
+        }
+        if let activeWindowSessionID = NativeVirtualAppWindowTracker.shared.orderedRecords.first?.payload.sessionID,
+           let matched = sessions.first(where: { $0.id == activeWindowSessionID }) {
+            return matched
+        }
+        return sessions.first
+    }
+
+    private func desktopModeDeviceKey(for session: ScrcpySessionModel?) -> String? {
+        guard let session else { return nil }
+        return MultiWindowPreferencesStore.normalizedDesktopModeDeviceKey(
+            canonicalDeviceKey: session.effectiveCanonicalDeviceKey,
+            sessionID: session.id,
+            host: session.hostReal
+        )
+    }
+
+    private func desktopModeAdvice(for session: ScrcpySessionModel?) -> DesktopModeAdvice {
+        let key = desktopModeDeviceKey(for: session)
+        let blocked = prefs.desktopModeBlockedRecord(forDeviceKey: key)
+        return DesktopModeCompatibilityAdvisor.evaluate(
+            identity: session?.deviceIdentity,
+            blockedRecord: blocked
+        )
     }
 
     public init() {}
@@ -136,20 +168,77 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 }
                 Toggle(NSLocalizedString("Dynamic Flex Display", comment: "Flex display toggle"), isOn: $prefs.vdFlexDisplayEnabled)
                 Toggle(NSLocalizedString("Ignore Encoder Size Constraints", comment: "Ignore encoder constraints toggle"), isOn: $prefs.vdIgnoreEncoderConstraints)
-                Toggle(NSLocalizedString("Show System Decorations", comment: "VD system decorations toggle"), isOn: $prefs.vdSystemDecorations)
-                VStack(alignment: .leading, spacing: 3) {
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(NSLocalizedString("Show System Decorations", comment: "VD system decorations toggle"), isOn: $prefs.vdSystemDecorations)
+                    Text(NSLocalizedString("Draws Android's status bar, navigation bar, and window title bar inside the virtual display (required prerequisite for Desktop Mode).", comment: "VD system decorations explanation"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
                     Toggle(NSLocalizedString("Android 17+ Desktop Mode", comment: "VD desktop mode toggle"), isOn: $prefs.vdDesktopMode)
                         .disabled(!prefs.vdSystemDecorations)
+                    Text(NSLocalizedString("Injects Android 17 (API 37+) desktop mode & ALLOWS_CONTENT_MODE_SWITCH flags for freeform window resizing, desktop taskbar, and native desktop interaction.", comment: "VD desktop mode explanation"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if !prefs.vdSystemDecorations {
                         Text(NSLocalizedString("Enable \"Show System Decorations\" above first (required by scrcpy v5.2).", comment: "Why desktop mode is disabled"))
                             .font(.caption2)
-                            .foregroundColor(.secondary)
-                    } else if prefs.vdDesktopMode {
-                        Text(NSLocalizedString("Best for desktop launcher windows. Some Android 17 / OEM ROMs block direct app launches; this app will automatically fall back to compatible mode if blocked.", comment: "Desktop mode compatibility note"))
-                            .font(.caption2)
                             .foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+
+                let compatTarget = activeCompatibilityTargetSession
+                let compatDeviceKey = desktopModeDeviceKey(for: compatTarget)
+                let compatAdvice = desktopModeAdvice(for: compatTarget)
+
+                desktopModeCompatibilityCard(
+                    target: compatTarget,
+                    advice: compatAdvice,
+                    availableSessions: savedADBSessions
+                )
+
+                if compatAdvice.isBlockedRecordActive {
+                    Button {
+                        ScrcpyHaptics.mediumImpact()
+                        prefs.clearDesktopModeBlocked(forDeviceKey: compatDeviceKey)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.counterclockwise.circle.fill")
+                                .foregroundColor(.orange)
+                            Text(NSLocalizedString("Clear Block Record & Retest", comment: "Clear desktop mode block record button"))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(.orange)
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                }
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    showDesktopModeGuide = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "book.pages.fill")
+                            .foregroundColor(.accentColor)
+                        Text(NSLocalizedString("How to Enable Correctly (Full Guide)", comment: "Open desktop mode setup guide button"))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.accentColor)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+
                 Toggle(NSLocalizedString("Destroy App Task on Close", comment: "VD destroy content toggle"), isOn: $prefs.vdDestroyContentOnClose)
 
                 Button {
@@ -333,6 +422,117 @@ public struct MultiWindowAndLauncherSettingsView: View {
         } message: {
             Text(NSLocalizedString("Scrcpy Cam v1.1.0+ already includes the Companion service. Removing the deprecated standalone package (com.scrcpy.remote.companion) prevents duplicate services and notifications.", comment: "Uninstall legacy standalone companion message"))
         }
+        .sheet(isPresented: $showDesktopModeGuide) {
+            let target = activeCompatibilityTargetSession
+            let targetKey = desktopModeDeviceKey(for: target)
+            DesktopModeGuideSheet(
+                deviceDisplayName: target?.displayTitle,
+                osVersion: target?.deviceIdentity?.osVersion,
+                advice: desktopModeAdvice(for: target),
+                onClearBlockedRecord: targetKey == nil ? nil : {
+                    prefs.clearDesktopModeBlocked(forDeviceKey: targetKey)
+                }
+            )
+        }
+    }
+
+    private func desktopModeBadgeColor(for level: DesktopModeRecommendationLevel) -> Color {
+        switch level {
+        case .recommended: return .green
+        case .cautionOEM: return .orange
+        case .blockedOnDevice: return .orange
+        case .unsupportedOS: return .red
+        case .unknownOS: return .secondary
+        }
+    }
+
+    @ViewBuilder
+    private func desktopModeCompatibilityCard(
+        target: ScrcpySessionModel?,
+        advice: DesktopModeAdvice,
+        availableSessions: [ScrcpySessionModel]
+    ) -> some View {
+        let tint = desktopModeBadgeColor(for: advice.level)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(NSLocalizedString("System Compatibility & Impact", comment: "Desktop mode compatibility card title"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                Spacer(minLength: 4)
+                if availableSessions.count > 1, let current = target {
+                    Menu {
+                        ForEach(availableSessions, id: \.id) { session in
+                            Button {
+                                selectedEcoSessionID = session.id
+                            } label: {
+                                if session.id == current.id {
+                                    Label(session.displayTitle, systemImage: "checkmark")
+                                } else {
+                                    Text(session.displayTitle)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(current.displayTitle)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.accentColor)
+                    }
+                    .buttonStyle(.borderless)
+                } else if let current = target {
+                    Text(current.displayTitle)
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 7, height: 7)
+                Text(advice.badgeTitle)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(tint)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.14), in: Capsule())
+
+            Text(advice.summary)
+                .font(.caption)
+                .foregroundColor(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(NSLocalizedString("Effects & Consequences", comment: "Desktop mode impacts heading"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.secondary)
+
+                ForEach(advice.impacts) { impact in
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: impact.isPositive ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundColor(impact.isPositive ? .green : .orange)
+                            .padding(.top, 1)
+                        Text(impact.text)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.vertical, 2)
     }
 
     /// Renders each unified Scrcpy Cam control as its own Form row with `.buttonStyle(.borderless)`
