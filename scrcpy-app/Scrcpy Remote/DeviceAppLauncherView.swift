@@ -657,6 +657,7 @@ public struct DeviceAppLauncherView: View {
                             ?? RemoteAndroidApp(packageName: pkg, displayName: appName, isSystemApp: false)
                         openInNewWindow(target, forceStop: forceReopenInVirtualDisplay)
                     }
+                    .id(activeSerial)
                 }
 
                 if supportsMultiWindow && !isSwitchMode && !dragTipDismissed {
@@ -1180,7 +1181,32 @@ public struct DeviceAppLauncherView: View {
             if !forceRefresh && RemoteAppListCacheStore.shared.isFresh(cached) {
                 isLoading = false
                 if resolvedSerial.isEmpty {
-                    resolvedSerial = "\(host):\(port)"
+                    resolvedSerial = DeviceEndpointAddress.formatSerial(host: host, port: port)
+                }
+                // Even when app list cache is fresh, still resolve rotated wireless ADB ports
+                // in the background so `DeviceControlCenterBar` connects to the live serial.
+                let capturedID = sessionID
+                let capturedH = host
+                let capturedP = port
+                let capturedTS = useTailscale
+                let capturedName = deviceDisplayName
+                Task {
+                    let lookup: ScrcpySessionModel = {
+                        if let saved = SessionManager.shared.getSession(id: capturedID) {
+                            return saved
+                        }
+                        let fallback = ScrcpySessionModel(host: "adb://\(capturedH)", port: capturedP, sessionName: capturedName)
+                        fallback.id = capturedID
+                        fallback.useTailscale = capturedTS
+                        return fallback
+                    }()
+                    if let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: lookup) {
+                        await MainActor.run {
+                            if self.resolvedSerial != resolved.serial {
+                                self.resolvedSerial = resolved.serial
+                            }
+                        }
+                    }
                 }
                 return
             }

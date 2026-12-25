@@ -105,7 +105,7 @@ public struct DeviceControlCenterBar: View {
             // Connection & Battery pill
             HStack(spacing: 6) {
                 Circle()
-                    .fill(hub.isConnected ? Color.green : Color.orange)
+                    .fill(statusDotColor)
                     .frame(width: 7, height: 7)
 
                 if let bat = hub.telemetry?.battery {
@@ -120,10 +120,33 @@ public struct DeviceControlCenterBar: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundColor(.secondary)
                     }
+                } else if hub.isConnected {
+                    Text(NSLocalizedString("Device Control", comment: "Control center compact title"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                } else if case .failed = hub.connectionState {
+                    Text(NSLocalizedString("Companion Offline", comment: "Control center companion offline"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.orange)
+
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        hub.forceReconnect()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(NSLocalizedString("Retry", comment: "Retry connecting companion"))
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 } else {
-                    Text(hub.isConnected
-                         ? NSLocalizedString("Device Control", comment: "Control center compact title")
-                         : NSLocalizedString("Connecting Companion...", comment: "Control center connecting"))
+                    Text(NSLocalizedString("Connecting Companion...", comment: "Control center connecting"))
                         .font(.caption.weight(.semibold))
                         .foregroundColor(.secondary)
                 }
@@ -231,6 +254,27 @@ public struct DeviceControlCenterBar: View {
     private var expandedControlBody: some View {
         VStack(alignment: .leading, spacing: 12) {
             Divider()
+
+            if case .failed(let reason) = hub.connectionState, !reason.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                    Text(reason)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(NSLocalizedString("Retry", comment: "Retry connecting companion")) {
+                        ScrcpyHaptics.lightImpact()
+                        hub.forceReconnect()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.borderless)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
 
             // Quick status + phone screen power button
             HStack(spacing: 8) {
@@ -390,6 +434,12 @@ public struct DeviceControlCenterBar: View {
                 }
             }
         }
+    }
+
+    private var statusDotColor: Color {
+        if hub.isConnected { return .green }
+        if case .failed = hub.connectionState { return .red }
+        return .orange
     }
 
     private func batterySymbol(for bat: CompanionBatteryInfo) -> String {

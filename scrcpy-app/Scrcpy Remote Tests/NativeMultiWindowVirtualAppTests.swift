@@ -976,18 +976,23 @@ struct NativeMultiWindowVirtualAppTests {
         let unifiedStartCmd = AndroidCompanionProtocol.buildStartServiceShellCommand(for: .unified)
         #expect(unifiedStartCmd.contains("am start-foreground-service -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService"))
         #expect(unifiedStartCmd.contains("am startservice -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService"))
+        let unifiedFgsCmd = AndroidCompanionProtocol.buildStartForegroundServiceShellCommand(for: .unified)
+        #expect(unifiedFgsCmd == "am start-foreground-service --user 0 -a com.fengkaobanli.scrcpycam.action.COMPANION_START -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService 2>&1")
+        let unifiedBgCmd = AndroidCompanionProtocol.buildStartBackgroundServiceShellCommand(for: .unified)
+        #expect(unifiedBgCmd == "am startservice --user 0 -a com.fengkaobanli.scrcpycam.action.COMPANION_START -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService 2>&1")
         let unifiedLaunchCmd = AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: .unified)
-        #expect(unifiedLaunchCmd == "am start -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity 2>&1")
+        #expect(unifiedLaunchCmd == "am start --user 0 -f 0x10000000 -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity 2>&1")
         let unifiedGrantCmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: .unified)
         #expect(unifiedGrantCmd == "cmd notification allow_listener com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener 2>&1")
 
         let legacyStartCmd = AndroidCompanionProtocol.buildStartServiceShellCommand(for: .legacy)
         #expect(legacyStartCmd.contains("com.scrcpy.remote.companion/.CompanionService"))
         let legacyLaunchCmd = AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: .legacy)
-        #expect(legacyLaunchCmd == "am start -n com.scrcpy.remote.companion/.CompanionLaunchActivity 2>&1")
+        #expect(legacyLaunchCmd == "am start --user 0 -f 0x10000000 -n com.scrcpy.remote.companion/.CompanionLaunchActivity 2>&1")
         let legacyGrantCmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: .legacy)
         #expect(legacyGrantCmd == "cmd notification allow_listener com.scrcpy.remote.companion/.CompanionNotificationListener 2>&1")
         #expect(AndroidCompanionProtocol.buildUninstallLegacyCompanionCommand() == "pm uninstall com.scrcpy.remote.companion 2>&1")
+        #expect(AndroidCompanionProtocol.buildStopLegacyCompanionCommand() == "am force-stop com.scrcpy.remote.companion 2>&1")
 
         // 3. `enabled_notification_listeners` parsing without cross-package false positives + safe merge
         let unifiedOnlyListeners = "com.android.systemui/.NotificationListener:com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
@@ -1088,6 +1093,79 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(residueReport.isUsingLegacyCompanionFallback == false)
         // Legacy notification permission must NOT mask missing unified permission!
         #expect(residueReport.notificationAccessGranted == false)
+    }
+
+    @Test func companionLaunchDiagnostics_andHubStreamStateRecovery() {
+        // 1. Launch shell output error detection (handles `am` returning exit code 0 on AMS rejection)
+        #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("Starting service: Intent { cmp=com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService }") == false)
+        #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("") == false)
+        #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("Error: Not allowed to start service Intent { ... }: app is in background") == true)
+        #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("java.lang.IllegalStateException: ForegroundServiceStartNotAllowedException") == true)
+        #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("Error: Activity class {com.fengkaobanli.scrcpycam/...} does not exist.") == true)
+        #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("SecurityException: Permission Denial") == true)
+
+        // 2. Actionable failure summarization for Android 15/ColorOS FGS limits, missing components, and legacy residue
+        let fgsSummary = AndroidCompanionProtocol.summarizeLaunchFailure(
+            target: .unified,
+            shellOutputs: ["fgs: Error: Not allowed to start service: app is in background"],
+            hasLegacyResidue: false
+        )
+        #expect(!fgsSummary.userMessage.isEmpty)
+        #expect(fgsSummary.technicalDetail.contains("app is in background"))
+
+        let missingSummary = AndroidCompanionProtocol.summarizeLaunchFailure(
+            target: .unified,
+            shellOutputs: ["act: Error: Activity class does not exist"],
+            hasLegacyResidue: false
+        )
+        #expect(missingSummary.userMessage != fgsSummary.userMessage)
+        #expect(missingSummary.technicalDetail.contains("does not exist"))
+
+        let residueSummary = AndroidCompanionProtocol.summarizeLaunchFailure(
+            target: .unified,
+            shellOutputs: ["fgs: Starting service: Intent { ... }"],
+            hasLegacyResidue: true
+        )
+        #expect(residueSummary.userMessage != missingSummary.userMessage)
+        #expect(!residueSummary.userMessage.isEmpty)
+
+        // 3. Regression test: CompanionHubStreamStateBox MUST clear `running` when a loop exits
+        // after maxConsecutiveFailures so subsequent foreground/reconnect attempts never deadlock.
+        let box = CompanionHubStreamStateBox()
+        #expect(box.isRunning == false)
+        guard let gen1 = box.startNewGeneration() else {
+            Issue.record("Expected gen1 to start")
+            return
+        }
+        #expect(box.isRunning == true)
+        #expect(box.isActive(generation: gen1) == true)
+        #expect(box.startNewGeneration() == nil)
+
+        // Simulate loop exiting on maxConsecutiveFailures via `defer { box.markLoopExited(generation:) }`
+        box.markLoopExited(generation: gen1)
+        #expect(box.isRunning == false)
+        #expect(box.isActive(generation: gen1) == false)
+
+        // Next start/reconnect MUST succeed cleanly
+        guard let gen2 = box.startNewGeneration() else {
+            Issue.record("Expected gen2 to start after gen1 exited")
+            return
+        }
+        #expect(gen2 != gen1)
+        #expect(box.isRunning == true)
+        // Stale gen1 exit call must NOT clobber active gen2
+        box.markLoopExited(generation: gen1)
+        #expect(box.isRunning == true)
+        #expect(box.isActive(generation: gen2) == true)
+
+        _ = box.stopAndTakeSocket()
+        #expect(box.isRunning == false)
+
+        // 4. Connection state convenience accessors
+        #expect(CompanionHubConnectionState.idle.isConnected == false)
+        #expect(CompanionHubConnectionState.connecting.isConnecting == true)
+        #expect(CompanionHubConnectionState.connected.isConnected == true)
+        #expect(CompanionHubConnectionState.failed("timeout").failureReason == "timeout")
     }
 
     @Test func adbClient_localDaemonLivenessAndRecoveryKeepsADBDevicesWorking() {

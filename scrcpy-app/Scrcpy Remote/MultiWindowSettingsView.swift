@@ -19,9 +19,18 @@ public struct MultiWindowAndLauncherSettingsView: View {
     @State private var selectedEcoSessionID: UUID? = nil
     @State private var ecosystemReport: AndroidEcosystemStatusReport? = nil
     @State private var isCheckingEcosystem: Bool = false
+    @State private var isStartingCompanion: Bool = false
+    @State private var isGrantingNotification: Bool = false
+    @State private var isUninstallingLegacy: Bool = false
     @State private var ecosystemActionNote: String? = nil
+    @State private var ecosystemActionDetail: String? = nil
+    @State private var ecosystemActionIsError: Bool = false
     @State private var showUninstallLegacyConfirm: Bool = false
     @State private var pendingUninstallSession: ScrcpySessionModel? = nil
+
+    private var isEcosystemBusy: Bool {
+        isCheckingEcosystem || isStartingCompanion || isGrantingNotification || isUninstallingLegacy
+    }
 
     private var savedADBSessions: [ScrcpySessionModel] {
         SessionManager.shared.loadSessions().filter { $0.deviceType == .adb }
@@ -171,6 +180,8 @@ public struct MultiWindowAndLauncherSettingsView: View {
                                 selectedEcoSessionID = newID
                                 ecosystemReport = nil
                                 ecosystemActionNote = nil
+                                ecosystemActionDetail = nil
+                                ecosystemActionIsError = false
                             }
                         }
                     )) {
@@ -180,13 +191,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     }
 
                     if let target = activeTarget {
-                        unifiedScrcpyCamCard(report: ecosystemReport, target: target)
-                    }
-
-                    if let note = ecosystemActionNote, !note.isEmpty {
-                        Text(note)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
+                        unifiedScrcpyCamRows(report: ecosystemReport, target: target)
                     }
                 }
             }
@@ -330,37 +335,39 @@ public struct MultiWindowAndLauncherSettingsView: View {
         }
     }
 
+    /// Renders each unified Scrcpy Cam control as its own Form row with `.buttonStyle(.borderless)`
+    /// so SwiftUI's `Form` never merges or swallows taps across multiple buttons inside a single cell.
     @ViewBuilder
-    private func unifiedScrcpyCamCard(report: AndroidEcosystemStatusReport?, target: ScrcpySessionModel) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // 1. Unified App Header + Version Badge + Refresh Action
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: "camera.aperture")
-                    .font(.title3.weight(.semibold))
-                    .foregroundColor(headerAccentColor(for: report))
-                    .frame(width: 28, height: 28)
+    private func unifiedScrcpyCamRows(report: AndroidEcosystemStatusReport?, target: ScrcpySessionModel) -> some View {
+        // Row 1: Unified App Header + Version Badge + Refresh Action
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "camera.aperture")
+                .font(.title3.weight(.semibold))
+                .foregroundColor(headerAccentColor(for: report))
+                .frame(width: 28, height: 28)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Scrcpy Cam")
-                        .font(.subheadline.weight(.semibold))
-                    Text(report?.installState == .legacyCompatibilityMode
-                         ? AndroidCompanionProtocol.legacyPackageName
-                         : AndroidCompanionProtocol.unifiedPackageName)
-                        .font(.caption2.monospaced())
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Scrcpy Cam")
+                    .font(.subheadline.weight(.semibold))
+                Text(report?.installState == .legacyCompatibilityMode
+                     ? AndroidCompanionProtocol.legacyPackageName
+                     : AndroidCompanionProtocol.unifiedPackageName)
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
 
-                Spacer(minLength: 6)
+            Spacer(minLength: 6)
 
-                if let report {
-                    unifiedVersionBadge(for: report)
-                }
+            if let report {
+                unifiedVersionBadge(for: report)
+            }
 
-                Button {
-                    ScrcpyHaptics.lightImpact()
-                    checkEcosystemStatus(for: target)
-                } label: {
+            Button {
+                ScrcpyHaptics.lightImpact()
+                checkEcosystemStatus(for: target)
+            } label: {
+                Group {
                     if isCheckingEcosystem {
                         ProgressView().controlSize(.mini)
                     } else {
@@ -368,108 +375,187 @@ public struct MultiWindowAndLauncherSettingsView: View {
                             .font(.subheadline.weight(.semibold))
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isCheckingEcosystem)
-                .accessibilityLabel(NSLocalizedString("Check Status & Version", comment: "Check companion and cam status"))
+                .frame(width: 30, height: 28)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.borderless)
+            .disabled(isEcosystemBusy)
+            .accessibilityLabel(NSLocalizedString("Check Status & Version", comment: "Check companion and cam status"))
+        }
+        .padding(.vertical, 2)
+
+        if let report {
+            // Optional contextual upgrade / install guidance
+            if let guidance = installGuidanceMessage(for: report) {
+                Text(guidance)
+                    .font(.caption2)
+                    .foregroundColor(report.needsUnifiedUpgrade ? .orange : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let report {
-                // Contextual upgrade / install guidance when unified v1.1.0+ is missing or outdated
-                if let guidance = installGuidanceMessage(for: report) {
-                    Text(guidance)
-                        .font(.caption2)
-                        .foregroundColor(report.needsUnifiedUpgrade ? .orange : .secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Divider()
-
-                // 2. Capability Sub-Row: Companion Service (v3)
-                capabilityStatusRow(
-                    title: NSLocalizedString("Companion Service", comment: "Capability row: companion service"),
-                    subtitle: NSLocalizedString("Icons / Clones / Telemetry · scrcpy_companion", comment: "Capability subtitle: companion service"),
-                    statusText: companionServiceStatusText(for: report),
-                    statusColor: report.companionService.isRunning
-                        ? .green
-                        : (report.preferredLaunchTarget != .none ? .orange : .secondary)
-                ) {
-                    if !report.companionService.isRunning && report.preferredLaunchTarget != .none {
-                        Button(NSLocalizedString("Start", comment: "Start companion service button")) {
-                            ScrcpyHaptics.lightImpact()
-                            startUnifiedOrCompatCompanion(for: target, report: report)
+            // Row 2: Capability — Companion Service (v3) with dedicated Start spinner
+            capabilityStatusRow(
+                title: NSLocalizedString("Companion Service", comment: "Capability row: companion service"),
+                subtitle: NSLocalizedString("Icons / Clones / Telemetry · scrcpy_companion", comment: "Capability subtitle: companion service"),
+                statusText: companionServiceStatusText(for: report),
+                statusColor: report.companionService.isRunning
+                    ? .green
+                    : (report.preferredLaunchTarget != .none ? .orange : .secondary)
+            ) {
+                if !report.companionService.isRunning && report.preferredLaunchTarget != .none {
+                    Button {
+                        ScrcpyHaptics.mediumImpact()
+                        startUnifiedOrCompatCompanion(for: target, report: report)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isStartingCompanion {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(NSLocalizedString("Starting...", comment: "Companion starting button state"))
+                                    .font(.caption2.weight(.semibold))
+                            } else {
+                                Text(NSLocalizedString("Start", comment: "Start companion service button"))
+                                    .font(.caption2.weight(.semibold))
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(isCheckingEcosystem)
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(.borderless)
+                    .disabled(isEcosystemBusy)
                 }
+            }
 
-                // 3. Capability Sub-Row: Notification Access
-                capabilityStatusRow(
-                    title: NSLocalizedString("Notification Sync", comment: "Capability row: notification sync"),
-                    subtitle: NSLocalizedString("NotificationListener · Live alerts & media", comment: "Capability subtitle: notification sync"),
-                    statusText: notificationAccessStatusText(for: report),
-                    statusColor: report.notificationAccessGranted
-                        ? .green
-                        : (report.preferredLaunchTarget != .none ? .orange : .secondary)
-                ) {
-                    if !report.notificationAccessGranted && report.preferredLaunchTarget != .none {
-                        Button(NSLocalizedString("Grant", comment: "Grant notification access button")) {
-                            ScrcpyHaptics.lightImpact()
-                            grantNotificationAccess(for: target, preferredTarget: report.preferredLaunchTarget)
+            // Row 3: Capability — Notification Access
+            capabilityStatusRow(
+                title: NSLocalizedString("Notification Sync", comment: "Capability row: notification sync"),
+                subtitle: NSLocalizedString("NotificationListener · Live alerts & media", comment: "Capability subtitle: notification sync"),
+                statusText: notificationAccessStatusText(for: report),
+                statusColor: report.notificationAccessGranted
+                    ? .green
+                    : (report.preferredLaunchTarget != .none ? .orange : .secondary)
+            ) {
+                if !report.notificationAccessGranted && report.preferredLaunchTarget != .none {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        grantNotificationAccess(for: target, preferredTarget: report.preferredLaunchTarget)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isGrantingNotification {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(NSLocalizedString("Granting...", comment: "Granting notification permission state"))
+                                    .font(.caption2.weight(.semibold))
+                            } else {
+                                Text(NSLocalizedString("Grant", comment: "Grant notification access button"))
+                                    .font(.caption2.weight(.semibold))
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(isCheckingEcosystem)
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(.borderless)
+                    .disabled(isEcosystemBusy)
                 }
+            }
 
-                // 4. Capability Sub-Row: Remote Camera & Haptics (TCP 19527)
-                capabilityStatusRow(
-                    title: NSLocalizedString("Remote Camera & Haptics", comment: "Capability row: remote cam and haptics"),
-                    subtitle: String(format: NSLocalizedString("TCP %d · SCAM / SCMC", comment: "Capability subtitle: remote cam port"), report.remoteCamService.port),
-                    statusText: remoteCamStatusText(for: report),
-                    statusColor: report.remoteCamService.isPortReachable
-                        ? .green
-                        : (report.app.isInstalled ? .orange : .secondary)
-                ) {
-                    EmptyView()
-                }
+            // Row 4: Capability — Remote Camera & Haptics (TCP 19527)
+            capabilityStatusRow(
+                title: NSLocalizedString("Remote Camera & Haptics", comment: "Capability row: remote cam and haptics"),
+                subtitle: String(format: NSLocalizedString("TCP %d · SCAM / SCMC", comment: "Capability subtitle: remote cam port"), report.remoteCamService.port),
+                statusText: remoteCamStatusText(for: report),
+                statusColor: report.remoteCamService.isPortReachable
+                    ? .green
+                    : (report.app.isInstalled ? .orange : .secondary)
+            ) {
+                EmptyView()
+            }
 
-                // 5. Optional Legacy Standalone Package Residue Banner (only shown when redundant)
-                if report.hasLegacyStandaloneResidue {
-                    HStack(alignment: .center, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundColor(.yellow)
-                        Text(NSLocalizedString("Deprecated standalone Companion detected. Safe to uninstall to avoid duplicate services or notifications.", comment: "Legacy standalone residue warning"))
-                            .font(.caption2)
-                            .foregroundColor(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button(NSLocalizedString("Uninstall", comment: "Uninstall legacy standalone companion button")) {
-                            ScrcpyHaptics.lightImpact()
-                            pendingUninstallSession = target
-                            showUninstallLegacyConfirm = true
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .tint(.orange)
-                        .disabled(isCheckingEcosystem)
-                    }
-                    .padding(8)
-                    .background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-            } else {
-                HStack(spacing: 8) {
-                    Text(NSLocalizedString("Tap Refresh to check Scrcpy Cam v1.1.0+ version, Companion v3, Notification Access, and TCP 19527 status.", comment: "Prompt before first unified status check"))
+            // Row 5: Action Feedback Banner (always visible & unmistakable on both success and failure)
+            if let note = ecosystemActionNote, !note.isEmpty {
+                ecosystemFeedbackBanner(note: note, detail: ecosystemActionDetail, isError: ecosystemActionIsError)
+            }
+
+            // Row 6: Optional Legacy Standalone Package Residue Banner
+            if report.hasLegacyStandaloneResidue {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(.orange)
+                    Text(NSLocalizedString("Deprecated standalone Companion detected. Safe to uninstall to avoid duplicate services or notifications.", comment: "Legacy standalone residue warning"))
+                        .font(.caption2)
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        pendingUninstallSession = target
+                        showUninstallLegacyConfirm = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isUninstallingLegacy {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(NSLocalizedString("Uninstalling...", comment: "Uninstalling legacy companion state"))
+                                    .font(.caption2.weight(.semibold))
+                            } else {
+                                Text(NSLocalizedString("Uninstall", comment: "Uninstall legacy standalone companion button"))
+                                    .font(.caption2.weight(.semibold))
+                            }
+                        }
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.orange.opacity(0.16), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isEcosystemBusy)
                 }
+                .padding(8)
+                .background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        } else {
+            Text(NSLocalizedString("Tap Refresh to check Scrcpy Cam v1.1.0+ version, Companion v3, Notification Access, and TCP 19527 status.", comment: "Prompt before first unified status check"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if let note = ecosystemActionNote, !note.isEmpty {
+                ecosystemFeedbackBanner(note: note, detail: ecosystemActionDetail, isError: ecosystemActionIsError)
             }
         }
-        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func ecosystemFeedbackBanner(note: String, detail: String?, isError: Bool) -> some View {
+        let tint: Color = isError ? .red : .green
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: isError ? "exclamationmark.octagon.fill" : "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(tint)
+                Text(note)
+                    .font(.caption)
+                    .foregroundColor(isError ? .primary : tint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func headerAccentColor(for report: AndroidEcosystemStatusReport?) -> Color {
@@ -591,6 +677,8 @@ public struct MultiWindowAndLauncherSettingsView: View {
     private func checkEcosystemStatus(for session: ScrcpySessionModel) {
         isCheckingEcosystem = true
         ecosystemActionNote = nil
+        ecosystemActionDetail = nil
+        ecosystemActionIsError = false
         Task {
             let result = await AndroidCompanionBridge.shared.inspectEcosystemStatus(for: session)
             await MainActor.run {
@@ -599,6 +687,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     ecosystemReport = report
                 }
                 if let err = result.errorNote {
+                    ecosystemActionIsError = true
                     ecosystemActionNote = err
                 }
             }
@@ -606,8 +695,10 @@ public struct MultiWindowAndLauncherSettingsView: View {
     }
 
     private func startUnifiedOrCompatCompanion(for session: ScrcpySessionModel, report: AndroidEcosystemStatusReport) {
-        isCheckingEcosystem = true
+        isStartingCompanion = true
         ecosystemActionNote = nil
+        ecosystemActionDetail = nil
+        ecosystemActionIsError = false
         let allowLegacyFallback = !report.isUnifiedApp
         Task {
             let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
@@ -617,7 +708,8 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 let adb = ADBClient.shared()
                 guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
                     DispatchQueue.main.async {
-                        isCheckingEcosystem = false
+                        isStartingCompanion = false
+                        ecosystemActionIsError = true
                         ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
                     }
                     return
@@ -627,19 +719,28 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     var rc: Int32 = -1
                     _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
                 }
-                AndroidCompanionBridge.shared.resetFailureBackoff(for: serial)
-                _ = AndroidCompanionBridge.shared.ensureCompanionReady(
+                let startResult = AndroidCompanionBridge.shared.startCompanionWithDiagnostics(
                     serial: serial,
                     listenPort: listenPort,
                     forceReinstall: false,
-                    allowLegacyAPKInstallFallback: allowLegacyFallback
+                    allowLegacyAPKInstallFallback: allowLegacyFallback,
+                    bypassCooldown: true,
+                    collectExtendedDiagnostics: true
                 )
-                let note = AndroidCompanionBridge.shared.lastStatusNote
                 let updatedReport = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
                 DispatchQueue.main.async {
-                    isCheckingEcosystem = false
+                    isStartingCompanion = false
                     ecosystemReport = updatedReport
-                    ecosystemActionNote = note.isEmpty ? nil : note
+                    if startResult.succeeded || updatedReport.companionService.isRunning {
+                        ecosystemActionIsError = false
+                        ecosystemActionNote = NSLocalizedString("Companion service started and connected.", comment: "Companion start success feedback")
+                        ecosystemActionDetail = nil
+                        AndroidCompanionHubRegistry.shared.forceReconnectMatching(serial: serial, host: host)
+                    } else {
+                        ecosystemActionIsError = true
+                        ecosystemActionNote = startResult.userMessage
+                        ecosystemActionDetail = startResult.technicalDetail.isEmpty ? nil : startResult.technicalDetail
+                    }
                 }
             }
         }
@@ -649,8 +750,10 @@ public struct MultiWindowAndLauncherSettingsView: View {
         for session: ScrcpySessionModel,
         preferredTarget: AndroidCompanionProtocol.CompanionLaunchTarget
     ) {
-        isCheckingEcosystem = true
+        isGrantingNotification = true
         ecosystemActionNote = nil
+        ecosystemActionDetail = nil
+        ecosystemActionIsError = false
         Task {
             let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
             let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
@@ -659,7 +762,8 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 let adb = ADBClient.shared()
                 guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
                     DispatchQueue.main.async {
-                        isCheckingEcosystem = false
+                        isGrantingNotification = false
+                        ecosystemActionIsError = true
                         ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
                     }
                     return
@@ -672,17 +776,25 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 )
                 let updatedReport = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
                 DispatchQueue.main.async {
-                    isCheckingEcosystem = false
+                    isGrantingNotification = false
                     ecosystemReport = updatedReport
-                    ecosystemActionNote = ok ? nil : NSLocalizedString("Auto-grant failed. Please allow notification access in Android Settings.", comment: "Auto grant failed")
+                    if ok && updatedReport.notificationAccessGranted {
+                        ecosystemActionIsError = false
+                        ecosystemActionNote = NSLocalizedString("Notification sync permission granted.", comment: "Notification access granted feedback")
+                    } else {
+                        ecosystemActionIsError = true
+                        ecosystemActionNote = NSLocalizedString("Auto-grant failed. Please allow notification access in Android Settings.", comment: "Auto grant failed")
+                    }
                 }
             }
         }
     }
 
     private func uninstallLegacyCompanion(for session: ScrcpySessionModel) {
-        isCheckingEcosystem = true
+        isUninstallingLegacy = true
         ecosystemActionNote = nil
+        ecosystemActionDetail = nil
+        ecosystemActionIsError = false
         Task {
             let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
             let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
@@ -691,7 +803,8 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 let adb = ADBClient.shared()
                 guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
                     DispatchQueue.main.async {
-                        isCheckingEcosystem = false
+                        isUninstallingLegacy = false
+                        ecosystemActionIsError = true
                         ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
                     }
                     return
@@ -700,11 +813,13 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 let result = AndroidCompanionBridge.shared.uninstallLegacyStandaloneCompanion(serial: serial, listenPort: listenPort)
                 let updatedReport = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
                 DispatchQueue.main.async {
-                    isCheckingEcosystem = false
+                    isUninstallingLegacy = false
                     ecosystemReport = updatedReport
+                    ecosystemActionIsError = !result.success
                     ecosystemActionNote = result.success
                         ? NSLocalizedString("Deprecated standalone Companion removed.", comment: "Legacy companion uninstalled")
-                        : (result.output.isEmpty ? NSLocalizedString("Uninstall failed. You can remove it manually on Android.", comment: "Legacy companion uninstall failed") : result.output)
+                        : NSLocalizedString("Uninstall failed. You can remove it manually on Android.", comment: "Legacy companion uninstall failed")
+                    ecosystemActionDetail = (!result.success && !result.output.isEmpty) ? result.output : nil
                 }
             }
         }

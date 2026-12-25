@@ -30,6 +30,7 @@ public enum AndroidCompanionProtocol {
     public static let unifiedExpectedVersionCode = 2
     public static let unifiedExpectedVersionName = "1.1.0"
     public static let unifiedServiceComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService"
+    public static let unifiedStartAction = "com.fengkaobanli.scrcpycam.action.COMPANION_START"
     public static let unifiedNotificationListenerComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
     public static let unifiedLaunchActivityComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity"
 
@@ -100,6 +101,26 @@ public enum AndroidCompanionProtocol {
         }
     }
 
+    public static func buildStartForegroundServiceShellCommand(for target: CompanionLaunchTarget) -> String {
+        let component = serviceComponent(for: target)
+        switch target {
+        case .unified, .none:
+            return "am start-foreground-service --user 0 -a \(unifiedStartAction) -n \(component) 2>&1"
+        case .legacy:
+            return "am start-foreground-service --user 0 -n \(component) 2>&1"
+        }
+    }
+
+    public static func buildStartBackgroundServiceShellCommand(for target: CompanionLaunchTarget) -> String {
+        let component = serviceComponent(for: target)
+        switch target {
+        case .unified, .none:
+            return "am startservice --user 0 -a \(unifiedStartAction) -n \(component) 2>&1"
+        case .legacy:
+            return "am startservice --user 0 -n \(component) 2>&1"
+        }
+    }
+
     public static func buildStartServiceShellCommand(for target: CompanionLaunchTarget) -> String {
         let component = serviceComponent(for: target)
         return "am start-foreground-service -n \(component) 2>&1 || am startservice -n \(component) 2>&1"
@@ -107,7 +128,7 @@ public enum AndroidCompanionProtocol {
 
     public static func buildLaunchTrampolineShellCommand(for target: CompanionLaunchTarget) -> String {
         let component = launchActivityComponent(for: target)
-        return "am start -n \(component) 2>&1"
+        return "am start --user 0 -f 0x10000000 -n \(component) 2>&1"
     }
 
     public static func buildAllowNotificationListenerShellCommand(for target: CompanionLaunchTarget) -> String {
@@ -117,6 +138,101 @@ public enum AndroidCompanionProtocol {
 
     public static func buildUninstallLegacyCompanionCommand() -> String {
         "pm uninstall \(legacyPackageName) 2>&1"
+    }
+
+    public static func buildStopLegacyCompanionCommand() -> String {
+        "am force-stop \(legacyPackageName) 2>&1"
+    }
+
+    /// Detects shell/AMS failure outputs even when `am` exits with status code 0.
+    public static func shellOutputIndicatesLaunchError(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        if lower.isEmpty { return false }
+        return lower.contains("error:")
+            || lower.contains("exception")
+            || lower.contains("not allowed")
+            || lower.contains("permission denial")
+            || lower.contains("does not exist")
+            || lower.contains("unable to start")
+            || lower.contains("failed to start")
+            || lower.contains("securityexception")
+    }
+
+    /// Converts raw `am` / `dumpsys` outputs into an actionable, user-readable message plus a compact technical detail string.
+    public static func summarizeLaunchFailure(
+        target: CompanionLaunchTarget,
+        shellOutputs: [String],
+        hasLegacyResidue: Bool
+    ) -> (userMessage: String, technicalDetail: String) {
+        let cleanedOutputs = shellOutputs
+            .map { raw in
+                raw.replacingOccurrences(of: "\r", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+        let combined = cleanedOutputs.joined(separator: " | ")
+        let lower = combined.lowercased()
+        let compactDetail = String(combined.prefix(220))
+
+        if lower.contains("foregroundservicestartnotallowedexception")
+            || lower.contains("not allowed to start service")
+            || lower.contains("app is in background")
+            || lower.contains("time limit already exhausted") {
+            return (
+                NSLocalizedString(
+                    "Android background restriction blocked auto-start. Open Scrcpy Cam once on your phone and tap Start Companion (or allow background activity).",
+                    comment: "Companion start blocked by Android background FGS restriction"
+                ),
+                compactDetail
+            )
+        }
+
+        if lower.contains("does not exist")
+            || lower.contains("unable to find explicit activity")
+            || lower.contains("service not found") {
+            return (
+                NSLocalizedString(
+                    "Companion service component was not found in Scrcpy Cam. Please reinstall Scrcpy Cam v1.1.0+ on Android.",
+                    comment: "Companion component missing in APK"
+                ),
+                compactDetail
+            )
+        }
+
+        if lower.contains("securityexception") || lower.contains("permission denial") {
+            return (
+                NSLocalizedString(
+                    "Android denied ADB permission to launch the companion service. Please open Scrcpy Cam on your phone to start it manually.",
+                    comment: "Companion launch permission denial"
+                ),
+                compactDetail
+            )
+        }
+
+        if lower.contains("address already in use") || (target == .unified && hasLegacyResidue) {
+            return (
+                NSLocalizedString(
+                    "Scrcpy Cam companion did not respond on scrcpy_companion. Uninstall the legacy standalone Companion package below or open Scrcpy Cam on your phone and tap Start.",
+                    comment: "Companion did not respond with legacy residue present"
+                ),
+                compactDetail
+            )
+        }
+
+        let fallbackMsg: String
+        if target == .unified {
+            fallbackMsg = NSLocalizedString(
+                "Scrcpy Cam companion did not respond after launch attempts. Open Scrcpy Cam on Android and tap Start Companion, or check Battery / Auto-Launch permissions.",
+                comment: "Unified companion start timeout"
+            )
+        } else {
+            fallbackMsg = NSLocalizedString(
+                "Companion service did not respond after launch attempts. Please check ADB connection and Android background permissions.",
+                comment: "Legacy companion start timeout"
+            )
+        }
+        return (fallbackMsg, compactDetail)
     }
 
     public struct NotificationListenerAccessStatus: Equatable {
@@ -479,6 +595,15 @@ public final class AndroidCompanionBridge {
         return (try? probe.switchTransport(serial: serial)) != nil
     }
 
+    public struct StartResult: Equatable {
+        public let pong: AndroidCompanionProtocol.PongInfo?
+        public let target: AndroidCompanionProtocol.CompanionLaunchTarget
+        public let userMessage: String
+        public let technicalDetail: String
+
+        public var succeeded: Bool { pong != nil }
+    }
+
     private init() {}
 
     /// Ensures the Android Companion service is actively listening on `localabstract:scrcpy_companion`.
@@ -486,7 +611,7 @@ public final class AndroidCompanionBridge {
     /// Priority order:
     /// 1. Already running (`PING` responds with protocol >= 3).
     /// 2. Unified `Scrcpy Cam` (`com.fengkaobanli.scrcpycam`, `versionCode >= 2`) — launches its
-    ///    exported `CompanionService` and falls back to `CompanionLaunchActivity`.
+    ///    exported `CompanionService` (FGS -> startservice -> translucent trampoline Activity).
     /// 3. Backward compatibility fallback: if unified v1.1.0+ is not installed, uses existing
     ///    legacy `com.scrcpy.remote.companion` (or optionally deploys the bundled legacy APK when
     ///    `allowLegacyAPKInstallFallback` is true).
@@ -496,29 +621,56 @@ public final class AndroidCompanionBridge {
         forceReinstall: Bool = false,
         allowLegacyAPKInstallFallback: Bool = true
     ) -> AndroidCompanionProtocol.PongInfo? {
-        if forceReinstall {
+        startCompanionWithDiagnostics(
+            serial: serial,
+            listenPort: listenPort,
+            forceReinstall: forceReinstall,
+            allowLegacyAPKInstallFallback: allowLegacyAPKInstallFallback,
+            bypassCooldown: forceReinstall,
+            collectExtendedDiagnostics: false
+        ).pong
+    }
+
+    /// Runs the full companion launch pipeline and returns structured diagnostics so UI callers
+    /// can always show an actionable message instead of failing silently.
+    public func startCompanionWithDiagnostics(
+        serial: String,
+        listenPort: Int,
+        forceReinstall: Bool = false,
+        allowLegacyAPKInstallFallback: Bool = true,
+        bypassCooldown: Bool = true,
+        collectExtendedDiagnostics: Bool = true
+    ) -> StartResult {
+        if forceReinstall || bypassCooldown {
             resetFailureBackoff(for: serial)
         }
         return lifecycleQueue.sync {
-            // 0. Circuit breaker: skip repeated failing push/install loops until cooldown expires.
-            if !forceReinstall, let backoff = remainingBackoff(for: serial) {
+            // 0. Circuit breaker: skip repeated automatic background loops until cooldown expires.
+            if !forceReinstall && !bypassCooldown, let backoff = remainingBackoff(for: serial) {
                 setStatusNote(backoff.lastError)
-                return nil
+                return StartResult(pong: nil, target: .none, userMessage: backoff.lastError, technicalDetail: "")
             }
 
             // 1. Fast path (~15ms): already running with matching or newer protocol version!
             if !forceReinstall,
-               let pong = ping(serial: serial, listenPort: listenPort),
+               let pong = ping(serial: serial, listenPort: listenPort, timeoutSeconds: 0.8),
                pong.protocolVersion >= AndroidCompanionProtocol.expectedProtocolVersion {
                 recordSuccess(for: serial)
-                setStatusNote("Scrcpy Cam companion v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))")
-                return pong
+                let okMsg = String(
+                    format: NSLocalizedString("Companion v%d is running (%@ API %d).", comment: "Companion active status"),
+                    pong.protocolVersion,
+                    pong.brand,
+                    pong.sdkInt
+                )
+                setStatusNote(okMsg)
+                return StartResult(pong: pong, target: .unified, userMessage: okMsg, technicalDetail: "")
             }
 
             // 1.5. Fast lock-free transport probe BEFORE touching `ADBClient.executeADBCommand` (`push`).
             guard isTransportOnline(serial: serial, listenPort: listenPort) else {
-                recordFailure(for: serial, error: "Device offline or unreachable")
-                return nil
+                let offlineMsg = NSLocalizedString("ADB device is offline or unreachable. Reconnect ADB and try again.", comment: "Companion ADB offline error")
+                recordFailure(for: serial, error: offlineMsg)
+                return StartResult(pong: nil, target: .none, userMessage: offlineMsg, technicalDetail: "transport offline: \(serial)")
             }
 
             // 2. Inspect unified `Scrcpy Cam` first, then legacy standalone package.
@@ -544,54 +696,121 @@ public final class AndroidCompanionBridge {
                     if installBundledLegacyCompanionAPK(serial: serial, listenPort: listenPort) {
                         launchTarget = .legacy
                     } else if launchTarget == .none {
-                        recordFailure(for: serial, error: lastStatusNote)
-                        return nil
+                        let note = lastStatusNote
+                        recordFailure(for: serial, error: note)
+                        return StartResult(pong: nil, target: .none, userMessage: note, technicalDetail: note)
                     }
                 } else if launchTarget == .none {
                     let message = unifiedVersion > 0
-                        ? "Scrcpy Cam v1.0.0 detected; please upgrade to Scrcpy Cam v1.1.0+"
-                        : "Scrcpy Cam v1.1.0+ is not installed on this Android device"
+                        ? NSLocalizedString("Current Scrcpy Cam is outdated. Upgrade to v1.1.0+ (unified) to enable the built-in Companion service.", comment: "Unified upgrade required guidance")
+                        : NSLocalizedString("Install the single Scrcpy Cam v1.1.0+ APK on your Android device to enable Companion & Remote Camera.", comment: "Install unified Scrcpy Cam guidance")
                     recordFailure(for: serial, error: message)
-                    return nil
+                    return StartResult(pong: nil, target: .none, userMessage: message, technicalDetail: "unifiedVersion=\(unifiedVersion), legacyVersion=\(legacyVersion)")
                 }
             }
 
-            // 3. Launch CompanionService (foreground service first, translucent trampoline fallback)
-            _ = runShell(
+            var shellOutputs: [String] = []
+
+            // 3A. Foreground service start with explicit `--user 0` and action
+            let fgsOut = runShell(
                 serial: serial,
                 listenPort: listenPort,
-                command: AndroidCompanionProtocol.buildStartServiceShellCommand(for: launchTarget),
-                timeoutSeconds: 4.0
+                command: AndroidCompanionProtocol.buildStartForegroundServiceShellCommand(for: launchTarget),
+                timeoutSeconds: 3.5
             )
-            if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 10, delayMs: 120) {
-                recordSuccess(for: serial)
-                let hostLabel = (launchTarget == .unified) ? "Scrcpy Cam" : "Legacy Companion"
-                setStatusNote("\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))")
-                return pong
+            if !fgsOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                shellOutputs.append("fgs: \(fgsOut.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+            if !AndroidCompanionProtocol.shellOutputIndicatesLaunchError(fgsOut) {
+                if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 6, delayMs: 120, pingTimeoutSeconds: 0.6) {
+                    recordSuccess(for: serial)
+                    let hostLabel = (launchTarget == .unified) ? "Scrcpy Cam" : "Legacy Companion"
+                    let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
+                    setStatusNote(okMsg)
+                    return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
+                }
             }
 
-            // Fallback trampoline Activity for strict OEM background-service restrictions (Android 14-16)
-            _ = runShell(
+            // 3B. Plain `am startservice` fallback (works around Android 15 dataSync background FGS limits)
+            let bgOut = runShell(
+                serial: serial,
+                listenPort: listenPort,
+                command: AndroidCompanionProtocol.buildStartBackgroundServiceShellCommand(for: launchTarget),
+                timeoutSeconds: 3.5
+            )
+            if !bgOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                shellOutputs.append("svc: \(bgOut.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+            if !AndroidCompanionProtocol.shellOutputIndicatesLaunchError(bgOut) {
+                if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 5, delayMs: 120, pingTimeoutSeconds: 0.6) {
+                    recordSuccess(for: serial)
+                    let hostLabel = (launchTarget == .unified) ? "Scrcpy Cam" : "Legacy Companion"
+                    let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
+                    setStatusNote(okMsg)
+                    return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
+                }
+            }
+
+            // 3C. Translucent trampoline Activity fallback for strict OEM background-service restrictions (Android 14-16 / ColorOS)
+            let actOut = runShell(
                 serial: serial,
                 listenPort: listenPort,
                 command: AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: launchTarget),
-                timeoutSeconds: 4.0
+                timeoutSeconds: 3.5
             )
-            if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 14, delayMs: 140) {
+            if !actOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                shellOutputs.append("act: \(actOut.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+            if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 8, delayMs: 140, pingTimeoutSeconds: 0.6) {
                 recordSuccess(for: serial)
                 let hostLabel = (launchTarget == .unified) ? "Scrcpy Cam" : "Legacy Companion"
-                setStatusNote("\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))")
-                return pong
+                let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
+                setStatusNote(okMsg)
+                return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
             }
 
-            let targetDesc = (launchTarget == .unified) ? "Scrcpy Cam" : "Companion APK"
-            recordFailure(for: serial, error: "\(targetDesc) installed but companion service did not respond")
-            return nil
+            // 3D. Optional read-only diagnostics when triggered explicitly by user tapping Start
+            if collectExtendedDiagnostics {
+                let targetPkg = (launchTarget == .unified)
+                    ? AndroidCompanionProtocol.unifiedPackageName
+                    : AndroidCompanionProtocol.legacyPackageName
+                let svcDump = runShell(
+                    serial: serial,
+                    listenPort: listenPort,
+                    command: "dumpsys activity services \(targetPkg) 2>/dev/null | grep -iE 'CompanionService|isForeground|app=ProcessRecord' | head -n 3",
+                    timeoutSeconds: 2.5
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !svcDump.isEmpty {
+                    shellOutputs.append("svcDump: \(svcDump)")
+                }
+                let unixSock = runShell(
+                    serial: serial,
+                    listenPort: listenPort,
+                    command: "grep -m1 scrcpy_companion /proc/net/unix 2>/dev/null",
+                    timeoutSeconds: 2.0
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !unixSock.isEmpty {
+                    shellOutputs.append("unix: listening")
+                }
+            }
+
+            let summary = AndroidCompanionProtocol.summarizeLaunchFailure(
+                target: launchTarget,
+                shellOutputs: shellOutputs,
+                hasLegacyResidue: (launchTarget == .unified && legacyVersion > 0)
+            )
+            recordFailure(for: serial, error: summary.userMessage)
+            return StartResult(
+                pong: nil,
+                target: launchTarget,
+                userMessage: summary.userMessage,
+                technicalDetail: summary.technicalDetail
+            )
         }
     }
 
-    public func ping(serial: String, listenPort: Int) -> AndroidCompanionProtocol.PongInfo? {
-        guard let sock = openCompanionSocket(serial: serial, listenPort: listenPort, timeoutSeconds: 1.5) else {
+    public func ping(serial: String, listenPort: Int, timeoutSeconds: Double = 0.8) -> AndroidCompanionProtocol.PongInfo? {
+        guard let sock = openCompanionSocket(serial: serial, listenPort: listenPort, timeoutSeconds: timeoutSeconds) else {
             return nil
         }
         defer { sock.close() }
@@ -914,9 +1133,15 @@ public final class AndroidCompanionBridge {
         }
     }
 
-    private func waitForPing(serial: String, listenPort: Int, attempts: Int, delayMs: UInt32) -> AndroidCompanionProtocol.PongInfo? {
+    private func waitForPing(
+        serial: String,
+        listenPort: Int,
+        attempts: Int,
+        delayMs: UInt32,
+        pingTimeoutSeconds: Double = 0.6
+    ) -> AndroidCompanionProtocol.PongInfo? {
         for _ in 0..<attempts {
-            if let pong = ping(serial: serial, listenPort: listenPort) {
+            if let pong = ping(serial: serial, listenPort: listenPort, timeoutSeconds: pingTimeoutSeconds) {
                 return pong
             }
             usleep(delayMs * 1000)

@@ -308,9 +308,97 @@ public enum CompanionHubProtocolParser {
 
 // MARK: - 3. Live Per-Device Companion Hub Client & Shared Registry
 
+public enum CompanionHubConnectionState: Equatable {
+    case idle
+    case connecting
+    case connected
+    case failed(String)
+
+    public var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+
+    public var isConnecting: Bool {
+        if case .connecting = self { return true }
+        return false
+    }
+
+    public var failureReason: String? {
+        if case .failed(let reason) = self { return reason }
+        return nil
+    }
+}
+
+/// Thread-safe generation & lifecycle guard for the companion SUBSCRIBE background loop.
+/// Exposed internally for deterministic unit testing of loop exit/restart recovery.
+final class CompanionHubStreamStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+    private var generation: UInt64 = 0
+    private var socket: ADBPOSIXSocket? = nil
+
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
+    func startNewGeneration() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        if running { return nil }
+        running = true
+        generation &+= 1
+        return generation
+    }
+
+    func markLoopExited(generation expected: UInt64) {
+        lock.lock()
+        if generation == expected {
+            running = false
+            socket = nil
+        }
+        lock.unlock()
+    }
+
+    func stopAndTakeSocket() -> ADBPOSIXSocket? {
+        lock.lock()
+        defer { lock.unlock() }
+        running = false
+        generation &+= 1
+        let s = socket
+        socket = nil
+        return s
+    }
+
+    func isActive(generation expected: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running && generation == expected
+    }
+
+    func setSocket(_ sock: ADBPOSIXSocket?, forGeneration expected: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard running && generation == expected else { return false }
+        socket = sock
+        return true
+    }
+
+    func clearSocketIfMatching(_ sock: ADBPOSIXSocket) {
+        lock.lock()
+        if socket === sock {
+            socket = nil
+        }
+        lock.unlock()
+    }
+}
+
 @MainActor
 public final class AndroidCompanionHubClient: ObservableObject {
     @Published public private(set) var isConnected: Bool = false
+    @Published public private(set) var connectionState: CompanionHubConnectionState = .idle
     @Published public private(set) var telemetry: CompanionTelemetrySnapshot? = nil
     @Published public private(set) var notificationsEnabled: Bool = false
     @Published public private(set) var notifications: [CompanionNotificationItem] = []
@@ -320,56 +408,8 @@ public final class AndroidCompanionHubClient: ObservableObject {
 
     public let serial: String
 
-    private final class StreamStateBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var running = false
-        private var generation: UInt64 = 0
-        private var socket: ADBPOSIXSocket? = nil
-
-        func startNewGeneration() -> UInt64? {
-            lock.lock()
-            defer { lock.unlock() }
-            if running { return nil }
-            running = true
-            generation &+= 1
-            return generation
-        }
-
-        func stopAndTakeSocket() -> ADBPOSIXSocket? {
-            lock.lock()
-            defer { lock.unlock() }
-            running = false
-            generation &+= 1
-            let s = socket
-            socket = nil
-            return s
-        }
-
-        func isActive(generation expected: UInt64) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return running && generation == expected
-        }
-
-        func setSocket(_ sock: ADBPOSIXSocket?, forGeneration expected: UInt64) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            guard running && generation == expected else { return false }
-            socket = sock
-            return true
-        }
-
-        func clearSocketIfMatching(_ sock: ADBPOSIXSocket) {
-            lock.lock()
-            if socket === sock {
-                socket = nil
-            }
-            lock.unlock()
-        }
-    }
-
     private let ioQueue = DispatchQueue(label: "com.scrcpy.remote.companion.hub", qos: .utility)
-    private let streamBox = StreamStateBox()
+    private let streamBox = CompanionHubStreamStateBox()
     private var subscriberCount: Int = 0
     private var isAppInBackground: Bool = false
     private var attemptedSilentPermissionGrant: Bool = false
@@ -443,6 +483,9 @@ public final class AndroidCompanionHubClient: ObservableObject {
 
     private func startSubscriptionLoop() {
         guard let gen = streamBox.startNewGeneration() else { return }
+        if !isConnected {
+            connectionState = .connecting
+        }
         let targetSerial = serial
         let box = streamBox
         ioQueue.async { [weak self] in
@@ -458,10 +501,13 @@ public final class AndroidCompanionHubClient: ObservableObject {
             }
         }
         isConnected = false
+        if subscriberCount == 0 || isAppInBackground {
+            connectionState = .idle
+        }
     }
 
     /// Interruptible sleep so `stopSubscriptionLoop()` exits promptly instead of stalling for seconds.
-    private nonisolated static func sleepInterruptible(milliseconds: UInt32, box: StreamStateBox, generation: UInt64) {
+    private nonisolated static func sleepInterruptible(milliseconds: UInt32, box: CompanionHubStreamStateBox, generation: UInt64) {
         let sliceMs: UInt32 = 100
         var elapsed: UInt32 = 0
         while elapsed < milliseconds && box.isActive(generation: generation) {
@@ -471,26 +517,65 @@ public final class AndroidCompanionHubClient: ObservableObject {
         }
     }
 
-    private nonisolated func runSubscribeLoop(serial: String, generation: UInt64, box: StreamStateBox) {
+    /// Ensures the local ADB daemon has an active transport for `serial` before probing Companion.
+    private nonisolated static func ensureADBTransportConnected(serial: String, timeoutSeconds: TimeInterval = 3.5) {
+        guard !serial.isEmpty else { return }
+        if DeviceEndpointResolver.isLocalADBTransportOnline(serial: serial) {
+            return
+        }
+        let sem = DispatchSemaphore(value: 0)
+        ADBClient.shared().executeADBCommandAsync(["connect", serial]) { _, _ in
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + timeoutSeconds)
+    }
+
+    private nonisolated func runSubscribeLoop(serial: String, generation: UInt64, box: CompanionHubStreamStateBox) {
+        defer {
+            // CRITICAL: Always clear `running` when the loop terminates (e.g. after maxConsecutiveFailures),
+            // otherwise future foreground returns or retain/reconnect calls get permanently stuck with `startNewGeneration() == nil`.
+            box.markLoopExited(generation: generation)
+        }
+
         var backoffMs: UInt32 = 2_000
         var consecutiveFailures = 0
+        var lastError = NSLocalizedString("Companion service unavailable.", comment: "Companion failed fallback message")
 
         while box.isActive(generation: generation) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isConnected else { return }
+                self.connectionState = .connecting
+            }
+
             let adb = ADBClient.shared()
-            guard adb.ensureADBLaunched() else {
+            guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
                 consecutiveFailures += 1
+                lastError = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
                 if consecutiveFailures >= Self.maxConsecutiveFailures { break }
                 Self.sleepInterruptible(milliseconds: 2_500, box: box, generation: generation)
                 continue
             }
             let listenPort = Int(adb.listenPort)
 
-            guard AndroidCompanionBridge.shared.ensureCompanionReady(serial: serial, listenPort: listenPort) != nil else {
+            // Ensure ADB daemon actually holds a transport for `serial` (fixes cached launcher open skipping `adb connect`).
+            Self.ensureADBTransportConnected(serial: serial, timeoutSeconds: 3.5)
+            guard box.isActive(generation: generation) else { break }
+
+            let startResult = AndroidCompanionBridge.shared.startCompanionWithDiagnostics(
+                serial: serial,
+                listenPort: listenPort,
+                forceReinstall: false,
+                allowLegacyAPKInstallFallback: true,
+                bypassCooldown: (consecutiveFailures == 0),
+                collectExtendedDiagnostics: false
+            )
+            guard startResult.succeeded else {
                 consecutiveFailures += 1
-                let note = AndroidCompanionBridge.shared.lastStatusNote
+                let note = startResult.userMessage.isEmpty ? AndroidCompanionBridge.shared.lastStatusNote : startResult.userMessage
+                if !note.isEmpty { lastError = note }
                 DispatchQueue.main.async { [weak self] in
                     self?.isConnected = false
-                    self?.lastStatusMessage = note
+                    self?.lastStatusMessage = lastError
                 }
                 if consecutiveFailures >= Self.maxConsecutiveFailures {
                     break
@@ -505,6 +590,7 @@ public final class AndroidCompanionHubClient: ObservableObject {
             // Connect long-lived SUBSCRIBE stream on `localabstract:scrcpy_companion`
             guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 8.0) else {
                 consecutiveFailures += 1
+                lastError = NSLocalizedString("Unable to open local ADB socket.", comment: "Companion local socket error")
                 if consecutiveFailures >= Self.maxConsecutiveFailures { break }
                 Self.sleepInterruptible(milliseconds: backoffMs, box: box, generation: generation)
                 backoffMs = min(backoffMs * 2, 30_000)
@@ -527,6 +613,7 @@ public final class AndroidCompanionHubClient: ObservableObject {
 
                 DispatchQueue.main.async { [weak self] in
                     self?.isConnected = true
+                    self?.connectionState = .connected
                     self?.lastStatusMessage = NSLocalizedString("Companion connected", comment: "Companion hub connected")
                 }
 
@@ -555,6 +642,7 @@ public final class AndroidCompanionHubClient: ObservableObject {
                 }
             } catch {
                 consecutiveFailures += 1
+                lastError = error.localizedDescription
             }
 
             sock.close()
@@ -570,6 +658,18 @@ public final class AndroidCompanionHubClient: ObservableObject {
             if box.isActive(generation: generation) {
                 Self.sleepInterruptible(milliseconds: backoffMs, box: box, generation: generation)
                 backoffMs = min(backoffMs * 2, 30_000)
+            }
+        }
+
+        // If we exited due to repeated failures (not an intentional stop/background), surface `.failed`
+        // so UI never stays stuck showing "Connecting Companion..." forever.
+        if box.isActive(generation: generation) && consecutiveFailures >= Self.maxConsecutiveFailures {
+            let finalError = lastError
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isConnected = false
+                self.lastStatusMessage = finalError
+                self.connectionState = .failed(finalError)
             }
         }
     }
@@ -699,5 +799,24 @@ public final class AndroidCompanionHubRegistry {
         let created = AndroidCompanionHubClient(serial: serial)
         clients[serial] = created
         return created
+    }
+
+    /// Triggers an immediate reconnect on the client for `serial` as well as any active client
+    /// sharing the same normalized host (e.g. after the user taps Start in Settings).
+    public func forceReconnectMatching(serial: String, host: String? = nil) {
+        let cleanHost = host.map { DeviceEndpointAddress.normalizeHost($0).lowercased() } ?? ""
+        for (registeredSerial, client) in clients {
+            let matchesSerial = (registeredSerial == serial)
+            let matchesHost: Bool = {
+                guard !cleanHost.isEmpty,
+                      let parsed = DeviceEndpointAddress.parseEndpointString(registeredSerial) else {
+                    return false
+                }
+                return DeviceEndpointAddress.normalizeHost(parsed.host).lowercased() == cleanHost
+            }()
+            if matchesSerial || matchesHost {
+                client.forceReconnect()
+            }
+        }
     }
 }
