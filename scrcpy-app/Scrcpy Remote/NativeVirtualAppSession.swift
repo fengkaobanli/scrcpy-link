@@ -1201,11 +1201,17 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     private var hasStartedInitialApp = false
     private var lastViewportPoints: CGSize = .zero
     private var lastViewportScale: CGFloat = 2.0
+    private var hasPendingViewportSyncAfterConnect: Bool = false
     private var resizeDebounceWorkItem: DispatchWorkItem?
     private var lastRequestedPixelSize: CGSize = .zero
     private var videoBitRate: Int = 4_000_000
     private var maxFPS: Int = 60
     private var preferredCodec: ScrcpyV4VideoCodec = .h264
+
+    /// Exposes the latest tracked display container size (points) for diagnostics and unit tests.
+    public var trackedViewportSizePoints: CGSize { lastViewportPoints }
+    /// Indicates whether a viewport update arrived while connecting and awaits post-connect reconciliation.
+    public var hasPendingPostConnectViewportSync: Bool { hasPendingViewportSyncAfterConnect }
 
     public init(payload: VirtualAppWindowPayload) {
         self.id = payload.windowInstanceID
@@ -1352,9 +1358,24 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let activeGeneration = runtimeState.advanceGeneration(stopped: false)
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        resizeDebounceWorkItem?.cancel()
+        resizeDebounceWorkItem = nil
         hasStartedInitialApp = false
         isWindowBackgrounded = false
-        lastViewportPoints = initialViewportSizePoints
+        hasPendingViewportSyncAfterConnect = false
+
+        let effectiveViewportPoints: CGSize = {
+            if VirtualWindowInitialViewportCoordinator.isValidViewportSize(initialViewportSizePoints) {
+                return initialViewportSizePoints
+            }
+            if VirtualWindowInitialViewportCoordinator.isValidViewportSize(lastViewportPoints) {
+                return lastViewportPoints
+            }
+            return .zero
+        }()
+        if VirtualWindowInitialViewportCoordinator.isValidViewportSize(effectiveViewportPoints) {
+            lastViewportPoints = effectiveViewportPoints
+        }
         lastViewportScale = max(1.0, scale)
 
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
@@ -1368,8 +1389,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let prefs = MultiWindowPreferencesStore.shared
         let maxLongEdge = prefs.virtualDisplayResolutionCap.maxLongEdge
         let initialSpec = VirtualDisplayResolutionCalculator.calculateSpec(
-            forWindowSize: initialViewportSizePoints.width > 120 && initialViewportSizePoints.height > 120
-                ? initialViewportSizePoints
+            forWindowSize: VirtualWindowInitialViewportCoordinator.isValidViewportSize(effectiveViewportPoints)
+                ? effectiveViewportPoints
                 : (isPad ? CGSize(width: 560, height: 740) : UIScreen.main.bounds.size),
             scale: lastViewportScale,
             dpiMode: dpiMode,
@@ -1398,11 +1419,6 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
         let payloadCopy = payload
         let codecCopy = preferredCodec
-        let longEdge = max(initialSpec.width, initialSpec.height)
-        let bitRateCopy = max(
-            videoBitRate,
-            VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: longEdge)
-        )
         let maxFPSCopy = maxFPS
         let savedSessionForCompat = SessionManager.shared.getSession(id: payloadCopy.sessionID)
         let resolvedDeviceKey = MultiWindowPreferencesStore.normalizedDesktopModeDeviceKey(
@@ -1474,15 +1490,38 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 self.audioState = newAudioState
             }
 
+            // Re-evaluate display spec with the freshest measured container bounds in case
+            // layout settled while ADB endpoint resolution was running.
+            let latestSpec: VirtualDisplaySpec
+            if VirtualWindowInitialViewportCoordinator.isValidViewportSize(self.lastViewportPoints) {
+                latestSpec = VirtualDisplayResolutionCalculator.calculateSpec(
+                    forWindowSize: self.lastViewportPoints,
+                    scale: self.lastViewportScale,
+                    dpiMode: dpiMode,
+                    customDPI: rememberedDPI,
+                    maxLongEdge: maxLongEdge,
+                    isPad: isPad
+                )
+            } else {
+                latestSpec = initialSpec
+            }
+            self.activeDPI = latestSpec.dpi
+            self.lastRequestedPixelSize = CGSize(width: latestSpec.width, height: latestSpec.height)
+            let latestLongEdge = max(latestSpec.width, latestSpec.height)
+            let finalBitRate = max(
+                self.videoBitRate,
+                VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: latestLongEdge)
+            )
+
             self.ioQueue.async { [weak self] in
                 guard let self, self.isGenerationActive(activeGeneration) else { return }
                 self.runConnectionPipeline(
                     generation: activeGeneration,
                     serial: effectiveSerial,
                     scid: allocatedSCID,
-                    initialSpec: initialSpec,
+                    initialSpec: latestSpec,
                     codec: codecCopy,
-                    bitRate: bitRateCopy,
+                    bitRate: finalBitRate,
                     maxFPS: maxFPSCopy,
                     compat: compatSnapshot
                 )
@@ -1921,6 +1960,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     state: .streaming
                 )
                 self.launchInitialAppIfNeeded()
+                self.reconcileStreamingViewportIfNeeded(initialVideoSize: initSize)
                 let knownMajor = DesktopModeCompatibilityAdvisor.parseAndroidMajorVersion(
                     from: self.desktopModeDeviceOSVersion
                 )
@@ -3329,17 +3369,118 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
     }
 
-    /// Debounced adaptive resize when the user drags / resizes this iPadOS window.
+    /// Pure helper deciding whether a streaming virtual display needs a one-shot adaptive
+    /// resize to match the latest measured display surface bounds (e.g. if container bounds
+    /// finished settling while `scrcpy-server` was still connecting).
+    nonisolated public static func targetSpecForViewportReconciliation(
+        currentVideoSize: CGSize,
+        latestViewportPoints: CGSize,
+        scale: CGFloat,
+        dpiMode: VirtualDisplayDPIMode,
+        customDPI: Int?,
+        maxLongEdge: Int,
+        isPad: Bool,
+        minDeltaPx: Int = 32,
+        minAspectDelta: Double = 0.02
+    ) -> VirtualDisplaySpec? {
+        guard latestViewportPoints.width > VirtualWindowInitialViewportCoordinator.minimumValidDimension,
+              latestViewportPoints.height > VirtualWindowInitialViewportCoordinator.minimumValidDimension else {
+            return nil
+        }
+        let spec = VirtualDisplayResolutionCalculator.calculateSpec(
+            forWindowSize: latestViewportPoints,
+            scale: max(1.0, scale),
+            dpiMode: dpiMode,
+            customDPI: customDPI,
+            maxLongEdge: maxLongEdge,
+            isPad: isPad
+        )
+        let curW = Int(currentVideoSize.width.rounded())
+        let curH = Int(currentVideoSize.height.rounded())
+        guard VirtualDisplayResolutionCalculator.shouldTriggerAdaptiveResize(
+            currentWidth: curW,
+            currentHeight: curH,
+            targetWidth: spec.width,
+            targetHeight: spec.height,
+            minDeltaPx: minDeltaPx,
+            minAspectDelta: minAspectDelta
+        ) else {
+            return nil
+        }
+        return spec
+    }
+
+    private func reconcileStreamingViewportIfNeeded(initialVideoSize: CGSize) {
+        let hadPendingUpdate = hasPendingViewportSyncAfterConnect
+        hasPendingViewportSyncAfterConnect = false
+        guard state.isStreaming, isAutoResizeEnabled else { return }
+        guard VirtualWindowInitialViewportCoordinator.isValidViewportSize(lastViewportPoints) else { return }
+
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let prefs = MultiWindowPreferencesStore.shared
+        let rememberedDPI = explicitOverrideDPI
+            ?? prefs.resolvedPreferredDPI(forPackage: currentPackageName, userId: currentUserId)
+        guard let targetSpec = Self.targetSpecForViewportReconciliation(
+            currentVideoSize: initialVideoSize,
+            latestViewportPoints: lastViewportPoints,
+            scale: lastViewportScale,
+            dpiMode: (rememberedDPI != nil) ? .custom : .autoTablet,
+            customDPI: rememberedDPI,
+            maxLongEdge: prefs.virtualDisplayResolutionCap.maxLongEdge,
+            isPad: isPad
+        ) else {
+            return
+        }
+
+        // One-shot debounced sync after stream becomes live (never causes reconnect storms).
+        resizeDebounceWorkItem?.cancel()
+        let delay: TimeInterval = hadPendingUpdate ? 0.18 : 0.22
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.state.isStreaming, self.isAutoResizeEnabled else { return }
+            let liveSize = self.videoSize.width > 0 ? self.videoSize : self.lastRequestedPixelSize
+            let latestRememberedDPI = self.explicitOverrideDPI
+                ?? MultiWindowPreferencesStore.shared.resolvedPreferredDPI(
+                    forPackage: self.currentPackageName,
+                    userId: self.currentUserId
+                )
+            guard let freshSpec = Self.targetSpecForViewportReconciliation(
+                currentVideoSize: liveSize,
+                latestViewportPoints: self.lastViewportPoints,
+                scale: self.lastViewportScale,
+                dpiMode: (latestRememberedDPI != nil) ? .custom : .autoTablet,
+                customDPI: latestRememberedDPI,
+                maxLongEdge: MultiWindowPreferencesStore.shared.virtualDisplayResolutionCap.maxLongEdge,
+                isPad: isPad
+            ) else {
+                return
+            }
+            self.sendResizeDisplay(width: freshSpec.width, height: freshSpec.height)
+        }
+        resizeDebounceWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        _ = targetSpec
+    }
+
+    /// Debounced adaptive resize when the user drags / resizes this iPadOS/iPhone window.
+    /// Updates arriving while connecting are preserved and reconciled once streaming starts.
     public func handleViewportSizeChanged(_ sizePoints: CGSize, scale: CGFloat) {
-        guard sizePoints.width > 120, sizePoints.height > 120 else { return }
-        if abs(sizePoints.width - lastViewportPoints.width) < 2 &&
-           abs(sizePoints.height - lastViewportPoints.height) < 2 {
+        guard VirtualWindowInitialViewportCoordinator.isValidViewportSize(sizePoints) else { return }
+        let safeScale = max(1.0, min(scale, 3.0))
+        let sizeUnchanged = abs(sizePoints.width - lastViewportPoints.width) < 1.5
+            && abs(sizePoints.height - lastViewportPoints.height) < 1.5
+        let scaleUnchanged = abs(safeScale - lastViewportScale) < 0.1
+        if sizeUnchanged && scaleUnchanged {
             return
         }
         lastViewportPoints = sizePoints
-        lastViewportScale = max(1.0, scale)
+        lastViewportScale = safeScale
 
-        guard state.isStreaming, isAutoResizeEnabled else { return }
+        guard state.isStreaming else {
+            // Preserve the latest settled container bounds so first stream frame reconciles cleanly.
+            hasPendingViewportSyncAfterConnect = true
+            return
+        }
+        guard isAutoResizeEnabled else { return }
 
         resizeDebounceWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
@@ -3348,22 +3489,17 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             let prefs = MultiWindowPreferencesStore.shared
             let rememberedDPI = self.explicitOverrideDPI
                 ?? prefs.resolvedPreferredDPI(forPackage: self.currentPackageName, userId: self.currentUserId)
-            let spec = VirtualDisplayResolutionCalculator.calculateSpec(
-                forWindowSize: sizePoints,
+            let curSize = self.videoSize.width > 0 ? self.videoSize : self.lastRequestedPixelSize
+            guard let spec = Self.targetSpecForViewportReconciliation(
+                currentVideoSize: curSize,
+                latestViewportPoints: self.lastViewportPoints,
                 scale: self.lastViewportScale,
                 dpiMode: (rememberedDPI != nil) ? .custom : .autoTablet,
                 customDPI: rememberedDPI,
                 maxLongEdge: prefs.virtualDisplayResolutionCap.maxLongEdge,
-                isPad: isPad
-            )
-            let curW = Int(self.videoSize.width > 0 ? self.videoSize.width : self.lastRequestedPixelSize.width)
-            let curH = Int(self.videoSize.height > 0 ? self.videoSize.height : self.lastRequestedPixelSize.height)
-
-            guard VirtualDisplayResolutionCalculator.shouldTriggerAdaptiveResize(
-                currentWidth: curW,
-                currentHeight: curH,
-                targetWidth: spec.width,
-                targetHeight: spec.height
+                isPad: isPad,
+                minDeltaPx: 32,
+                minAspectDelta: 0.02
             ) else {
                 return
             }

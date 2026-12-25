@@ -107,6 +107,7 @@ public struct NativeVirtualAppWindowView: View {
     public let onDismissInline: (() -> Void)?
 
     @StateObject private var session: NativeVirtualAppSession
+    @StateObject private var initialViewportCoordinator = VirtualWindowInitialViewportCoordinator()
     @ObservedObject private var prefs = MultiWindowPreferencesStore.shared
     @Environment(\.scenePhase) private var scenePhase
 
@@ -120,8 +121,8 @@ public struct NativeVirtualAppWindowView: View {
     @State private var hasStartedSession: Bool = false
     @State private var inlineUnlockSerial: String? = nil
     @State private var isCheckingPreLaunchLock: Bool = false
-    @State private var pendingLaunchViewportSize: CGSize = .zero
-    @State private var pendingLaunchScale: CGFloat = 2.0
+    @State private var isAwaitingViewportForResume: Bool = false
+    @State private var initialViewportFallbackWorkItem: DispatchWorkItem? = nil
 
     // Compact draggable floating handle & two-level menu state
     @State private var isMenuExpanded: Bool = false
@@ -171,15 +172,24 @@ public struct NativeVirtualAppWindowView: View {
                     .allowsHitTesting(false)
                 }
 
-                // Native hardware-decoded video layer + touch/scroll/keyboard surface
-                NativeVirtualAppDisplayRepresentable(session: session) { window in
-                    if let window {
-                        if hostWindow !== window {
-                            hostWindow = window
+                // Native hardware-decoded video layer + touch/scroll/keyboard surface.
+                // Measure the display surface's OWN real `bounds.size` and `window.screen.scale`
+                // (1:1 identical coordinate space to what `AVSampleBufferDisplayLayer` renders into)
+                // so `new_display` matches the exact full window aspect ratio with zero black bars.
+                NativeVirtualAppDisplayRepresentable(
+                    session: session,
+                    onResolveWindow: { window in
+                        if let window {
+                            if hostWindow !== window {
+                                hostWindow = window
+                            }
+                            session.attachHostWindow(window)
                         }
-                        session.attachHostWindow(window)
+                    },
+                    onViewportBoundsChanged: { measuredSize, measuredScale in
+                        handleMeasuredDisplayViewport(size: measuredSize, scale: measuredScale)
                     }
-                }
+                )
                 .ignoresSafeArea()
 
                 // Connecting / Disconnected / Error overlay (fully opaque)
@@ -249,20 +259,48 @@ public struct NativeVirtualAppWindowView: View {
                 if let sceneSessionID = hostWindow?.windowScene?.session.persistentIdentifier {
                     session.attachSceneSessionID(sceneSessionID)
                 }
-                guard !hasStartedSession else { return }
-                hasStartedSession = true
-                let scale = hostWindow?.screen.scale ?? UIScreen.main.scale
-                pendingLaunchViewportSize = geometry.size
-                pendingLaunchScale = scale
-                beginLaunchWithInlineUnlockGate(
-                    viewportSize: geometry.size,
-                    scale: scale,
-                    bypassGate: payload.bypassPreLaunchUnlockGate
-                )
                 scheduleHandleDim()
+
+                guard !hasStartedSession else { return }
+                // Wait for `NativeVirtualAppDisplayUIView` to report its real non-zero full bounds
+                // instead of racing ahead with safe-area-inset or `.zero` SwiftUI geometry.
+                // Safety fallback ensures we never stall if UIKit layout callbacks are delayed.
+                initialViewportFallbackWorkItem?.cancel()
+                let geometryFullFallback = VirtualWindowInitialViewportCoordinator.fullContainerSize(
+                    geometrySize: geometry.size,
+                    topInset: geometry.safeAreaInsets.top,
+                    bottomInset: geometry.safeAreaInsets.bottom,
+                    leadingInset: geometry.safeAreaInsets.leading,
+                    trailingInset: geometry.safeAreaInsets.trailing
+                )
+                let fallbackItem = DispatchWorkItem {
+                    guard !hasStartedSession else { return }
+                    let liveFallbackSize: CGSize = {
+                        if let winSize = hostWindow?.bounds.size,
+                           VirtualWindowInitialViewportCoordinator.isValidViewportSize(winSize) {
+                            return winSize
+                        }
+                        if VirtualWindowInitialViewportCoordinator.isValidViewportSize(geometryFullFallback) {
+                            return geometryFullFallback
+                        }
+                        return isDedicatedWindowScene ? .zero : UIScreen.main.bounds.size
+                    }()
+                    let liveFallbackScale = hostWindow?.screen.scale ?? UIScreen.main.scale
+                    initialViewportCoordinator.commitFallbackIfNeeded(
+                        fallbackSize: liveFallbackSize,
+                        scale: liveFallbackScale
+                    ) { committedSize, committedScale in
+                        commitInitialWindowLaunch(viewportSize: committedSize, scale: committedScale)
+                    }
+                }
+                initialViewportFallbackWorkItem = fallbackItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: fallbackItem)
             }
             .onDisappear {
                 dimWorkItem?.cancel()
+                initialViewportFallbackWorkItem?.cancel()
+                initialViewportFallbackWorkItem = nil
+                initialViewportCoordinator.cancelPending()
                 // Dedicated iPadOS window scenes are deterministically torn down by close button,
                 // ActiveVirtualWindowsSheet, or `UIScene.didDisconnectNotification` — never prematurely
                 // stopped on transient SwiftUI layout transitions. Inline iPhone sheets stop on disappear.
@@ -1078,7 +1116,34 @@ public struct NativeVirtualAppWindowView: View {
         .navigationViewStyle(StackNavigationViewStyle())
     }
 
-    // MARK: - Inline Pre-Launch & Reconnect Lockscreen Gate
+    // MARK: - Display Surface Viewport Coordination & Inline Unlock Gate
+
+    private func handleMeasuredDisplayViewport(size: CGSize, scale: CGFloat) {
+        initialViewportCoordinator.recordMeasuredViewport(size: size, scale: scale) { committedSize, committedScale in
+            commitInitialWindowLaunch(viewportSize: committedSize, scale: committedScale)
+        }
+
+        if isAwaitingViewportForResume && inlineUnlockSerial == nil,
+           let resolved = initialViewportCoordinator.resolvedViewportForResumeOrReconnect(
+               fallbackWindowSize: hostWindow?.bounds.size,
+               fallbackScale: hostWindow?.screen.scale ?? scale
+           ) {
+            isAwaitingViewportForResume = false
+            session.start(initialViewportSizePoints: resolved.size, scale: resolved.scale)
+        }
+    }
+
+    private func commitInitialWindowLaunch(viewportSize: CGSize, scale: CGFloat) {
+        guard !hasStartedSession else { return }
+        hasStartedSession = true
+        initialViewportFallbackWorkItem?.cancel()
+        initialViewportFallbackWorkItem = nil
+        beginLaunchWithInlineUnlockGate(
+            viewportSize: viewportSize,
+            scale: scale,
+            bypassGate: payload.bypassPreLaunchUnlockGate
+        )
+    }
 
     private func beginLaunchWithInlineUnlockGate(
         viewportSize: CGSize,
@@ -1106,25 +1171,53 @@ public struct NativeVirtualAppWindowView: View {
             if lockState == .locked {
                 inlineUnlockSerial = effectiveSerial
             } else {
-                session.start(initialViewportSizePoints: viewportSize, scale: scale)
+                // Prefer the freshest full display-surface bounds observed while checking lock state.
+                let fresh = initialViewportCoordinator.resolvedViewportForResumeOrReconnect(
+                    fallbackWindowSize: hostWindow?.bounds.size ?? viewportSize,
+                    fallbackScale: hostWindow?.screen.scale ?? scale
+                )
+                session.start(
+                    initialViewportSizePoints: fresh?.size ?? viewportSize,
+                    scale: fresh?.scale ?? scale
+                )
             }
         }
     }
 
     private func reconnectWithUnlockGate() {
-        let size = pendingLaunchViewportSize.width > 100 ? pendingLaunchViewportSize : UIScreen.main.bounds.size
-        let scale = hostWindow?.screen.scale ?? pendingLaunchScale
+        let fallbackScale = hostWindow?.screen.scale ?? UIScreen.main.scale
+        let resolved = initialViewportCoordinator.resolvedViewportForResumeOrReconnect(
+            fallbackWindowSize: hostWindow?.bounds.size ?? (isDedicatedWindowScene ? nil : UIScreen.main.bounds.size),
+            fallbackScale: fallbackScale
+        )
         session.stop(silent: true)
-        beginLaunchWithInlineUnlockGate(viewportSize: size, scale: scale, bypassGate: false)
+        guard let resolved else {
+            isAwaitingViewportForResume = true
+            return
+        }
+        beginLaunchWithInlineUnlockGate(viewportSize: resolved.size, scale: resolved.scale, bypassGate: false)
     }
 
     private func resumeAfterInlineUnlockOverlay() {
         inlineUnlockSerial = nil
-        let size = pendingLaunchViewportSize.width > 100 ? pendingLaunchViewportSize : UIScreen.main.bounds.size
-        let scale = hostWindow?.screen.scale ?? pendingLaunchScale
+        // Always start with the target window's full display-surface bounds (never the unlock
+        // mini-window's compact 440x760 overlay bounds or stale pre-layout geometry).
+        let fallbackScale = hostWindow?.screen.scale ?? UIScreen.main.scale
+        let resolved = initialViewportCoordinator.resolvedViewportForResumeOrReconnect(
+            fallbackWindowSize: hostWindow?.bounds.size ?? (isDedicatedWindowScene ? nil : UIScreen.main.bounds.size),
+            fallbackScale: fallbackScale
+        )
+        guard let resolved else {
+            isAwaitingViewportForResume = true
+            return
+        }
         // Give Android 200ms after stopping the main-display unlock mirror to free its encoder slot.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            session.start(initialViewportSizePoints: size, scale: scale)
+            let latest = initialViewportCoordinator.resolvedViewportForResumeOrReconnect(
+                fallbackWindowSize: hostWindow?.bounds.size ?? resolved.size,
+                fallbackScale: hostWindow?.screen.scale ?? resolved.scale
+            ) ?? resolved
+            session.start(initialViewportSizePoints: latest.size, scale: latest.scale)
         }
     }
 

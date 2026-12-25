@@ -422,6 +422,8 @@ public struct DeviceAppLauncherView: View {
     @State private var showSystemApps: Bool = MultiWindowPreferencesStore.shared.showSystemAppsByDefault
     @State private var forceReopenInVirtualDisplay: Bool = true
     @State private var inlinePresentedPayload: VirtualAppWindowPayload? = nil
+    @State private var deferredInlinePayloadAfterUnlock: VirtualAppWindowPayload? = nil
+    @State private var isUnlockSheetPresented: Bool = false
     @State private var recentPackages: [String] = RemoteAppLaunchService.shared.recentPackages
     @State private var showLauncherSettingsSheet: Bool = false
     @State private var showActiveWindowsSheet: Bool = false
@@ -638,7 +640,13 @@ public struct DeviceAppLauncherView: View {
                     unlockCoordinator.cancelUnlock(forDeviceKey: current.deviceKey)
                 }
             }
-        )) { req in
+        ), onDismiss: {
+            isUnlockSheetPresented = false
+            if let deferred = deferredInlinePayloadAfterUnlock {
+                deferredInlinePayloadAfterUnlock = nil
+                inlinePresentedPayload = deferred
+            }
+        }) { req in
             DeviceUnlockMiniWindowView(
                 serial: req.serial,
                 deviceDisplayName: req.deviceDisplayName,
@@ -655,6 +663,9 @@ public struct DeviceAppLauncherView: View {
                 }
             )
             .adaptiveIPadSheetSizing()
+            .onAppear {
+                isUnlockSheetPresented = true
+            }
         }
         .fullScreenCover(item: $inlinePresentedPayload) { payload in
             NativeVirtualAppWindowView(
@@ -1225,7 +1236,22 @@ public struct DeviceAppLauncherView: View {
             ) {
                 let verifiedPayload = payload.withBypassPreLaunchUnlockGate(true)
                 MultiWindowVirtualAppOpener.open(payload: verifiedPayload) { fallbackPayload in
-                    inlinePresentedPayload = fallbackPayload
+                    // On iPhone, wait until the unlock mini-window sheet finishes dismissing so
+                    // `.fullScreenCover` presents cleanly at full screen bounds without racing
+                    // against the sheet's dismiss transition.
+                    if isUnlockSheetPresented || unlockCoordinator.activeSheetRequest != nil {
+                        deferredInlinePayloadAfterUnlock = fallbackPayload
+                        let expectedID = fallbackPayload.windowInstanceID
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                            if deferredInlinePayloadAfterUnlock?.windowInstanceID == expectedID {
+                                deferredInlinePayloadAfterUnlock = nil
+                                isUnlockSheetPresented = false
+                                inlinePresentedPayload = fallbackPayload
+                            }
+                        }
+                    } else {
+                        inlinePresentedPayload = fallbackPayload
+                    }
                 }
             }
         }

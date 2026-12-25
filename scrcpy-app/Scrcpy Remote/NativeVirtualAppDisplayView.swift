@@ -35,6 +35,9 @@ extension NativeVirtualAppSession: NativeDisplayStreamInteractiveSession {}
 
 public final class NativeVirtualAppDisplayUIView: UIView {
     public weak var session: (any NativeDisplayStreamInteractiveSession)?
+    /// Reports the exact rendered display surface `bounds.size` and `window.screen.scale`
+    /// whenever layout or window attachment produces a valid size/scale change.
+    public var onViewportBoundsChanged: ((CGSize, CGFloat) -> Void)?
 
     public let displayLayer: AVSampleBufferDisplayLayer = {
         let layer = AVSampleBufferDisplayLayer()
@@ -48,6 +51,7 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     private let minTouchMoveInterval: CFTimeInterval = 1.0 / 60.0 // Cap 120/240Hz ProMotion flood to crisp 60Hz
     private var nextPointerId: UInt64 = 1
     private var lastReportedBoundsSize: CGSize = .zero
+    private var lastReportedScale: CGFloat = 0
     private var isForegroundObserverInstalled = false
     private let layerLock = NSLock()
     private var stallStartTime: CFAbsoluteTime = 0
@@ -95,6 +99,11 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         true
     }
 
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        reportViewportBoundsIfNeeded()
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
         CATransaction.begin()
@@ -102,13 +111,28 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         displayLayer.frame = bounds
         CATransaction.commit()
 
+        reportViewportBoundsIfNeeded()
+    }
+
+    public func reportViewportBoundsIfNeeded(forceNotifyHost: Bool = false) {
         let currentSize = bounds.size
-        if currentSize.width > 100, currentSize.height > 100,
-           (abs(currentSize.width - lastReportedBoundsSize.width) >= 1 ||
-            abs(currentSize.height - lastReportedBoundsSize.height) >= 1) {
+        guard currentSize.width > 120, currentSize.height > 120 else { return }
+        let scale = window?.screen.scale ?? UIScreen.main.scale
+        let sizeChanged = abs(currentSize.width - lastReportedBoundsSize.width) >= 1
+            || abs(currentSize.height - lastReportedBoundsSize.height) >= 1
+        let scaleChanged = abs(scale - lastReportedScale) >= 0.1
+
+        guard sizeChanged || scaleChanged || forceNotifyHost else { return }
+
+        if sizeChanged || scaleChanged {
             lastReportedBoundsSize = currentSize
-            let scale = window?.screen.scale ?? UIScreen.main.scale
+            lastReportedScale = scale
             session?.handleViewportSizeChanged(currentSize, scale: scale)
+        }
+        if let onViewportBoundsChanged {
+            DispatchQueue.main.async {
+                onViewportBoundsChanged(currentSize, scale)
+            }
         }
     }
 
@@ -374,10 +398,12 @@ public final class NativeVirtualAppDisplayUIView: UIView {
 struct NativeVirtualAppDisplayRepresentable: UIViewRepresentable {
     @ObservedObject var session: NativeVirtualAppSession
     var onResolveWindow: ((UIWindow?) -> Void)?
+    var onViewportBoundsChanged: ((CGSize, CGFloat) -> Void)?
 
     func makeUIView(context: Context) -> NativeVirtualAppDisplayUIView {
         let view = NativeVirtualAppDisplayUIView()
         view.session = session
+        view.onViewportBoundsChanged = onViewportBoundsChanged
         session.onVideoSampleBuffer = { [weak view] sampleBuffer, flushFirst in
             view?.enqueueDecodedFrame(sampleBuffer, flushFirst: flushFirst)
         }
@@ -389,12 +415,15 @@ struct NativeVirtualAppDisplayRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: NativeVirtualAppDisplayUIView, context: Context) {
         uiView.session = session
+        uiView.onViewportBoundsChanged = onViewportBoundsChanged
         if let win = uiView.window {
             onResolveWindow?(win)
         }
+        uiView.reportViewportBoundsIfNeeded()
     }
 
     static func dismantleUIView(_ uiView: NativeVirtualAppDisplayUIView, coordinator: ()) {
+        uiView.onViewportBoundsChanged = nil
         uiView.flushLayer()
     }
 }

@@ -10,6 +10,7 @@
 //     seamless aspect-ratio swap via RESIZE_DISPLAY or ROTATE_DEVICE for virtual display).
 //
 
+import Combine
 import Foundation
 import UIKit
 
@@ -149,6 +150,64 @@ public enum VirtualDisplayResolutionCalculator {
         return max(clampedMin, rounded)
     }
 
+    /// Aligns width and height to multiples of `alignment` while minimizing aspect-ratio distortion
+    /// relative to `(rawWidth, rawHeight)` and strictly staying within `[minimum, maxLongEdge]`.
+    public static func alignPreservingAspect(
+        rawWidth: CGFloat,
+        rawHeight: CGFloat,
+        maxLongEdge: Int,
+        alignment: Int = defaultAlignment,
+        minimum: Int = minDimension
+    ) -> (width: Int, height: Int) {
+        let safeAlign = max(8, alignment)
+        let clampedMin = ((minimum + safeAlign - 1) / safeAlign) * safeAlign
+        let alignedMax = max(clampedMin, (maxLongEdge / safeAlign) * safeAlign)
+
+        let baseW = min(alignedMax, align(rawWidth, alignment: safeAlign, minimum: minimum))
+        let baseH = min(alignedMax, align(rawHeight, alignment: safeAlign, minimum: minimum))
+
+        guard rawWidth > 0, rawHeight > 0 else {
+            return (baseW, baseH)
+        }
+
+        let targetAspect = Double(rawWidth) / Double(rawHeight)
+        let baseAspect = Double(baseW) / Double(baseH)
+        let baseError = abs(baseAspect - targetAspect) / max(targetAspect, 0.0001)
+        // Preserve exact standard nearest-rounding when aspect error is already imperceptible (<= 0.35%)
+        if baseError <= 0.0035 {
+            return (baseW, baseH)
+        }
+
+        let floorW = max(clampedMin, min(alignedMax, Int(floor(rawWidth / CGFloat(safeAlign))) * safeAlign))
+        let ceilW = max(clampedMin, min(alignedMax, Int(ceil(rawWidth / CGFloat(safeAlign))) * safeAlign))
+        let floorH = max(clampedMin, min(alignedMax, Int(floor(rawHeight / CGFloat(safeAlign))) * safeAlign))
+        let ceilH = max(clampedMin, min(alignedMax, Int(ceil(rawHeight / CGFloat(safeAlign))) * safeAlign))
+
+        let candidateWidths = Array(Set([floorW, ceilW, baseW]))
+        let candidateHeights = Array(Set([floorH, ceilH, baseH]))
+
+        var bestW = baseW
+        var bestH = baseH
+        var bestAspectError = baseError
+        var bestDistance = abs(Double(baseW) - Double(rawWidth)) + abs(Double(baseH) - Double(rawHeight))
+
+        for w in candidateWidths {
+            for h in candidateHeights {
+                guard max(w, h) <= alignedMax, min(w, h) >= clampedMin else { continue }
+                let aspect = Double(w) / Double(h)
+                let error = abs(aspect - targetAspect) / max(targetAspect, 0.0001)
+                let dist = abs(Double(w) - Double(rawWidth)) + abs(Double(h) - Double(rawHeight))
+                if error + 1e-6 < bestAspectError || (abs(error - bestAspectError) <= 1e-6 && dist < bestDistance) {
+                    bestW = w
+                    bestH = h
+                    bestAspectError = error
+                    bestDistance = dist
+                }
+            }
+        }
+        return (bestW, bestH)
+    }
+
     /// Computes an optimal, encoder-aligned virtual display resolution and DPI matching the
     /// live iPad/iPhone window dimensions (Split View, Slide Over, Stage Manager, or full screen).
     public static func calculateSpec(
@@ -171,6 +230,15 @@ public enum VirtualDisplayResolutionCalculator {
             maxAllowedLongEdge,
             max(1080, maxLongEdge ?? (isPad ? defaultMaxLongEdgePad : defaultMaxLongEdgePhone))
         )
+
+        // Preserve aspect ratio if an unusually narrow window falls below `minDimension`
+        let shortEdge = min(rawW, rawH)
+        if shortEdge > 0 && shortEdge < CGFloat(minDimension) {
+            let upRatio = CGFloat(minDimension) / shortEdge
+            rawW *= upRatio
+            rawH *= upRatio
+        }
+
         let longEdge = max(rawW, rawH)
         if longEdge > CGFloat(effectiveMaxEdge) {
             let ratio = CGFloat(effectiveMaxEdge) / longEdge
@@ -178,21 +246,28 @@ public enum VirtualDisplayResolutionCalculator {
             rawH *= ratio
         }
 
-        let alignedW = align(rawW, alignment: alignment, minimum: minDimension)
-        let alignedH = align(rawH, alignment: alignment, minimum: minDimension)
+        let aligned = alignPreservingAspect(
+            rawWidth: rawW,
+            rawHeight: rawH,
+            maxLongEdge: effectiveMaxEdge,
+            alignment: alignment,
+            minimum: minDimension
+        )
 
         let dpi = resolveDPI(
             mode: dpiMode,
             customDPI: customDPI,
-            pixelWidth: alignedW,
-            pixelHeight: alignedH,
+            pixelWidth: aligned.width,
+            pixelHeight: aligned.height,
             isPad: isPad
         )
-        return VirtualDisplaySpec(width: alignedW, height: alignedH, dpi: dpi)
+        return VirtualDisplaySpec(width: aligned.width, height: aligned.height, dpi: dpi)
     }
 
-    /// Calculates tablet-friendly DPI so Android apps recognize >= 600dp smallestWidth on iPad
-    /// and automatically activate tablet / landscape / multi-column layouts.
+    /// Calculates density appropriate to the host device:
+    /// - iPad: targets >= 600dp smallestWidth so Android apps enable tablet / multi-pane layouts.
+    /// - iPhone: targets ~400dp smallestWidth matching native phone readability (never triggering
+    ///   tiny tablet layouts on high-DPI 3x iPhone screens like 1200x2608).
     public static func resolveDPI(
         mode: VirtualDisplayDPIMode,
         customDPI: Int?,
@@ -207,9 +282,8 @@ public enum VirtualDisplayResolutionCalculator {
             return custom
         }
 
-        // Auto mode: target >= 600dp smallest width on iPad / landscape windows so apps use tablet UI.
         let shortSide = min(pixelWidth, pixelHeight)
-        if isPad || shortSide >= 960 {
+        if isPad {
             // smallestWidthDp = shortSide * 160 / dpi.
             // To keep smallestWidthDp around 640-800dp while remaining crisp & readable across
             // both 1280px multi-window panes and full-screen iPad Pro M4 native displays (2420/2752px):
@@ -218,8 +292,11 @@ public enum VirtualDisplayResolutionCalculator {
             let clamped = max(160, min(420, idealDPI))
             return ((clamped + 10) / 20) * 20
         } else {
-            // Compact / phone-sized window: crisp phone density
-            return 280
+            // iPhone: scale DPI cleanly with shortSide so smallestWidthDp stays around ~400dp
+            // across 1280px (240dpi), 1920px (360dpi), and native 3x iPhone Pro (460-480dpi).
+            let idealDPI = Int((Double(shortSide) * 160.0 / 400.0).rounded())
+            let clamped = max(200, min(480, idealDPI))
+            return ((clamped + 10) / 20) * 20
         }
     }
 
@@ -588,5 +665,145 @@ private struct LiveScreenRotationDependencies: ScreenRotationDependencies {
 
     @objc public var isActiveVirtualDisplay: Bool {
         isVirtualDisplaySession
+    }
+}
+
+// MARK: - 5. First-Open Display Container Viewport Readiness Coordinator (Pure & Testable)
+
+/// Coordinates initial virtual-window launch sizing against the ACTUAL display surface bounds
+/// (`NativeVirtualAppDisplayUIView.bounds`):
+/// - Rejects `.zero` or transient tiny layout bounds so `scrcpy-server` never races ahead with
+///   guessed fallback dimensions.
+/// - Applies a short stabilization debounce so iPadOS scene transitions / iPhone fullScreenCover
+///   presentations settle to their true full container bounds before the first `new_display` launch.
+/// - Continuously tracks the target window's latest real full bounds (completely isolated from any
+///   smaller unlock mini-window overlay) for post-unlock launch and manual reconnect.
+@MainActor
+public final class VirtualWindowInitialViewportCoordinator: ObservableObject {
+    nonisolated public static let minimumValidDimension: CGFloat = 120.0
+
+    public private(set) var latestValidViewport: (size: CGSize, scale: CGFloat)? = nil
+    public private(set) var hasCommittedInitialLaunch: Bool = false
+
+    private let stabilizationDelay: TimeInterval
+    private let maxWaitAfterFirstValid: TimeInterval
+    private var firstValidTimestamp: CFAbsoluteTime? = nil
+    private var pendingCommitWorkItem: DispatchWorkItem? = nil
+
+    public init(
+        stabilizationDelay: TimeInterval = 0.06,
+        maxWaitAfterFirstValid: TimeInterval = 0.24
+    ) {
+        self.stabilizationDelay = max(0, stabilizationDelay)
+        self.maxWaitAfterFirstValid = max(stabilizationDelay, maxWaitAfterFirstValid)
+    }
+
+    nonisolated public static func isValidViewportSize(_ size: CGSize) -> Bool {
+        size.width.isFinite
+            && size.height.isFinite
+            && size.width > minimumValidDimension
+            && size.height > minimumValidDimension
+    }
+
+    /// Reconstructs the full edge-to-edge container size from a safe-area-inset `GeometryProxy`
+    /// (used strictly as a safety fallback if UIKit display bounds have not reported yet).
+    nonisolated public static func fullContainerSize(
+        geometrySize: CGSize,
+        topInset: CGFloat,
+        bottomInset: CGFloat,
+        leadingInset: CGFloat,
+        trailingInset: CGFloat
+    ) -> CGSize {
+        CGSize(
+            width: geometrySize.width + max(0, leadingInset) + max(0, trailingInset),
+            height: geometrySize.height + max(0, topInset) + max(0, bottomInset)
+        )
+    }
+
+    /// Records a real measured `(bounds.size, screen.scale)` from the display surface itself.
+    /// Zero or sub-minimum dimensions are ignored (never triggering premature launch).
+    public func recordMeasuredViewport(
+        size: CGSize,
+        scale: CGFloat,
+        onCommitInitialLaunch: @escaping (CGSize, CGFloat) -> Void
+    ) {
+        guard Self.isValidViewportSize(size) else { return }
+        let safeScale = max(1.0, min(scale, 3.0))
+        latestValidViewport = (size, safeScale)
+
+        guard !hasCommittedInitialLaunch else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if firstValidTimestamp == nil {
+            firstValidTimestamp = now
+        }
+        let elapsed = now - (firstValidTimestamp ?? now)
+        let remainingBudget = max(0, maxWaitAfterFirstValid - elapsed)
+        let effectiveDelay = min(stabilizationDelay, remainingBudget)
+
+        pendingCommitWorkItem?.cancel()
+        pendingCommitWorkItem = nil
+
+        if effectiveDelay <= 0.001 {
+            commitNow(onCommitInitialLaunch: onCommitInitialLaunch)
+            return
+        }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.commitNow(onCommitInitialLaunch: onCommitInitialLaunch)
+        }
+        pendingCommitWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDelay, execute: workItem)
+    }
+
+    /// Commits a fallback launch ONLY if no initial launch has happened yet.
+    /// Prefers any already-measured display surface bounds over the fallback argument.
+    public func commitFallbackIfNeeded(
+        fallbackSize: CGSize,
+        scale: CGFloat,
+        onCommitInitialLaunch: @escaping (CGSize, CGFloat) -> Void
+    ) {
+        guard !hasCommittedInitialLaunch else { return }
+        pendingCommitWorkItem?.cancel()
+        pendingCommitWorkItem = nil
+
+        if let measured = latestValidViewport {
+            hasCommittedInitialLaunch = true
+            onCommitInitialLaunch(measured.size, measured.scale)
+            return
+        }
+        guard Self.isValidViewportSize(fallbackSize) else { return }
+        let safeScale = max(1.0, min(scale, 3.0))
+        latestValidViewport = (fallbackSize, safeScale)
+        hasCommittedInitialLaunch = true
+        onCommitInitialLaunch(fallbackSize, safeScale)
+    }
+
+    /// Resolves the authoritative full target-window viewport size for resuming after an unlock
+    /// mini-window or performing a reconnect — always preferring the measured display surface
+    /// bounds rather than any smaller unlock overlay or stale initial geometry.
+    public func resolvedViewportForResumeOrReconnect(
+        fallbackWindowSize: CGSize?,
+        fallbackScale: CGFloat
+    ) -> (size: CGSize, scale: CGFloat)? {
+        if let measured = latestValidViewport {
+            return measured
+        }
+        if let fallbackWindowSize, Self.isValidViewportSize(fallbackWindowSize) {
+            return (fallbackWindowSize, max(1.0, min(fallbackScale, 3.0)))
+        }
+        return nil
+    }
+
+    public func cancelPending() {
+        pendingCommitWorkItem?.cancel()
+        pendingCommitWorkItem = nil
+    }
+
+    private func commitNow(onCommitInitialLaunch: (CGSize, CGFloat) -> Void) {
+        guard !hasCommittedInitialLaunch, let measured = latestValidViewport else { return }
+        pendingCommitWorkItem = nil
+        hasCommittedInitialLaunch = true
+        onCommitInitialLaunch(measured.size, measured.scale)
     }
 }

@@ -2140,4 +2140,217 @@ struct NativeMultiWindowVirtualAppTests {
         let restored = VirtualAppWindowPayload(userActivity: bypassed.toUserActivity())
         #expect(restored?.bypassPreLaunchUnlockGate == true)
     }
+
+    // MARK: - First-Open Multi-Window Viewport Sizing & iPhone Black-Bar Prevention Tests
+
+    @Test func virtualDisplayCalculator_iPhoneFullScreenAndSafeAreaMinimizeAspectErrorAndPreservePhoneDPI() {
+        let phoneCases: [(name: String, size: CGSize, scale: CGFloat, cap: VirtualDisplayResolutionCap)] = [
+            ("iPhone 16 Pro Full Native", CGSize(width: 402, height: 874), 3.0, .native),
+            ("iPhone 16 Pro Full 1920", CGSize(width: 402, height: 874), 3.0, .hd1920),
+            ("iPhone 16 Pro Full 1280", CGSize(width: 402, height: 874), 3.0, .balanced1280),
+            ("iPhone 16 Pro SafeArea Native", CGSize(width: 402, height: 778), 3.0, .native),
+            ("iPhone 16 Pro Max Full Native", CGSize(width: 440, height: 956), 3.0, .native),
+            ("iPhone 15/14 Full Native", CGSize(width: 390, height: 844), 3.0, .native),
+        ]
+
+        for item in phoneCases {
+            let spec = VirtualDisplayResolutionCalculator.calculateSpec(
+                forWindowSize: item.size,
+                scale: item.scale,
+                dpiMode: .autoTablet,
+                maxLongEdge: item.cap.maxLongEdge,
+                isPad: false
+            )
+            // Strictly 16px encoder aligned and within cap
+            #expect(spec.width % 16 == 0)
+            #expect(spec.height % 16 == 0)
+            #expect(max(spec.width, spec.height) <= item.cap.maxLongEdge)
+
+            // Aspect ratio closely matches the iPhone container (< 1.0% error -> visually zero black bars)
+            let targetAspect = Double(item.size.width / item.size.height)
+            let actualAspect = Double(spec.width) / Double(spec.height)
+            let relativeAspectError = abs(actualAspect - targetAspect) / targetAspect
+            #expect(relativeAspectError < 0.01)
+
+            // Aspect-fit video rect covers >= 99% of both container width and height without cropping
+            let containerBounds = CGRect(origin: .zero, size: item.size)
+            let fitted = IPadWindowViewportCalculator.aspectFitVideoRect(
+                videoSize: CGSize(width: spec.width, height: spec.height),
+                inWindowBounds: containerBounds
+            )
+            #expect(fitted.width / item.size.width >= 0.99)
+            #expect(fitted.height / item.size.height >= 0.99)
+            #expect(fitted.width <= item.size.width + 0.01)
+            #expect(fitted.height <= item.size.height + 0.01)
+
+            // Phone Auto DPI keeps smallestWidthDp in comfortable phone range (~350-450dp, never tablet >= 600dp)
+            let swDp = Double(min(spec.width, spec.height)) * 160.0 / Double(spec.dpi)
+            #expect(swDp >= 350.0 && swDp <= 460.0)
+        }
+
+        // Verify iPhone 16 Pro native exact optimal 16px match: 1200x2608 (0.037% aspect error)
+        let iphone16Pro = VirtualDisplayResolutionCalculator.calculateSpec(
+            forWindowSize: CGSize(width: 402, height: 874),
+            scale: 3.0,
+            dpiMode: .autoTablet,
+            maxLongEdge: VirtualDisplayResolutionCap.native.maxLongEdge,
+            isPad: false
+        )
+        #expect(iphone16Pro.width == 1200)
+        #expect(iphone16Pro.height == 2608)
+        #expect(iphone16Pro.dpi == 480)
+    }
+
+    @Test func virtualDisplayCalculator_iPadMultiWindowOrientationsAndNarrowSplitPreserveAspect() {
+        let padCases: [(size: CGSize, scale: CGFloat, expectPortrait: Bool)] = [
+            (CGSize(width: 1210, height: 834), 2.0, false),   // iPad Pro 11" landscape full
+            (CGSize(width: 834, height: 1210), 2.0, true),    // iPad Pro 11" portrait full
+            (CGSize(width: 600, height: 834), 2.0, true),     // iPad 50/50 split
+            (CGSize(width: 320, height: 834), 2.0, true),     // iPad narrow Slide Over
+            (CGSize(width: 780, height: 620), 2.0, false),    // Stage Manager freeform window
+        ]
+
+        for item in padCases {
+            let spec = VirtualDisplayResolutionCalculator.calculateSpec(
+                forWindowSize: item.size,
+                scale: item.scale,
+                dpiMode: .autoTablet,
+                maxLongEdge: VirtualDisplayResolutionCap.native.maxLongEdge,
+                isPad: true
+            )
+            #expect(spec.width % 16 == 0)
+            #expect(spec.height % 16 == 0)
+            #expect((spec.height > spec.width) == item.expectPortrait)
+
+            let targetAspect = Double(item.size.width / item.size.height)
+            let actualAspect = Double(spec.width) / Double(spec.height)
+            let relativeAspectError = abs(actualAspect - targetAspect) / targetAspect
+            #expect(relativeAspectError < 0.015)
+        }
+    }
+
+    @Test @MainActor func initialViewportCoordinator_ignoresZeroStabilizesTransitionsAndPreservesFullBoundsAcrossUnlock() async {
+        // 1. Safe-area reconstruction helper restores exact iPhone 16 Pro edge-to-edge full size
+        let reconstructed = VirtualWindowInitialViewportCoordinator.fullContainerSize(
+            geometrySize: CGSize(width: 402, height: 778),
+            topInset: 62,
+            bottomInset: 34,
+            leadingInset: 0,
+            trailingInset: 0
+        )
+        #expect(reconstructed == CGSize(width: 402, height: 874))
+
+        // 2. Zero or sub-minimum bounds NEVER trigger premature launch
+        let coord = VirtualWindowInitialViewportCoordinator(
+            stabilizationDelay: 0.05,
+            maxWaitAfterFirstValid: 0.20
+        )
+        var committedStarts: [(CGSize, CGFloat)] = []
+        coord.recordMeasuredViewport(size: .zero, scale: 3.0) { s, sc in
+            committedStarts.append((s, sc))
+        }
+        coord.recordMeasuredViewport(size: CGSize(width: 0, height: 874), scale: 3.0) { s, sc in
+            committedStarts.append((s, sc))
+        }
+        coord.recordMeasuredViewport(size: CGSize(width: 100, height: 100), scale: 3.0) { s, sc in
+            committedStarts.append((s, sc))
+        }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(committedStarts.isEmpty)
+        #expect(coord.hasCommittedInitialLaunch == false)
+        #expect(coord.latestValidViewport == nil)
+
+        // 3. Transient layout size followed by real full screen settles to the final size and commits ONCE
+        coord.recordMeasuredViewport(size: CGSize(width: 402, height: 778), scale: 3.0) { s, sc in
+            committedStarts.append((s, sc))
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        coord.recordMeasuredViewport(size: CGSize(width: 402, height: 874), scale: 3.0) { s, sc in
+            committedStarts.append((s, sc))
+        }
+        try? await Task.sleep(nanoseconds: 90_000_000)
+        #expect(committedStarts.count == 1)
+        #expect(committedStarts.first?.0 == CGSize(width: 402, height: 874))
+        #expect(committedStarts.first?.1 == 3.0)
+        #expect(coord.hasCommittedInitialLaunch == true)
+
+        // 4. Subsequent resize updates latestValidViewport without double-launching
+        coord.recordMeasuredViewport(size: CGSize(width: 874, height: 402), scale: 3.0) { s, sc in
+            committedStarts.append((s, sc))
+        }
+        #expect(committedStarts.count == 1)
+        #expect(coord.latestValidViewport?.size == CGSize(width: 874, height: 402))
+
+        // 5. Post-unlock resume on iPad uses the target window's FULL bounds, never the 440x760 unlock mini-window size
+        let unlockCoord = VirtualWindowInitialViewportCoordinator(
+            stabilizationDelay: 0.0,
+            maxWaitAfterFirstValid: 0.05
+        )
+        var initialPadLaunch: CGSize? = nil
+        unlockCoord.recordMeasuredViewport(size: CGSize(width: 1180, height: 820), scale: 2.0) { s, _ in
+            initialPadLaunch = s
+        }
+        #expect(initialPadLaunch == CGSize(width: 1180, height: 820))
+
+        // Even if the user resized the target window while the compact unlock mini-window was overlaid,
+        // resuming after unlock picks the target window's latest full bounds (never 440x760).
+        unlockCoord.recordMeasuredViewport(size: CGSize(width: 1210, height: 834), scale: 2.0) { _, _ in }
+        let resumed = unlockCoord.resolvedViewportForResumeOrReconnect(
+            fallbackWindowSize: CGSize(width: 440, height: 760),
+            fallbackScale: 2.0
+        )
+        #expect(resumed?.size == CGSize(width: 1210, height: 834))
+        #expect(resumed?.scale == 2.0)
+
+        // Unlock mirror session itself ignores viewport resize notifications and never sends RESIZE_DISPLAY
+        let unlockMirror = NativeMainDisplayUnlockSession()
+        unlockMirror.handleViewportSizeChanged(CGSize(width: 440, height: 760), scale: 2.0)
+        #expect(unlockMirror.videoSize == .zero)
+    }
+
+    @Test @MainActor func nativeSession_preservesConnectingViewportUpdatesAndReconcilesMismatchedInitialStream() {
+        let payload = VirtualAppWindowPayload(
+            sessionID: UUID(),
+            host: "192.0.2.77",
+            port: "5555",
+            packageName: "com.tencent.mm",
+            appLabel: "WeChat",
+            deviceDisplayName: "Phone"
+        )
+        let session = NativeVirtualAppSession(payload: payload)
+
+        // Viewport updates arriving before streaming starts must be preserved (not silently dropped)
+        session.handleViewportSizeChanged(.zero, scale: 3.0)
+        #expect(session.trackedViewportSizePoints == .zero)
+        #expect(session.hasPendingPostConnectViewportSync == false)
+
+        session.handleViewportSizeChanged(CGSize(width: 402, height: 874), scale: 3.0)
+        #expect(session.trackedViewportSizePoints == CGSize(width: 402, height: 874))
+        #expect(session.hasPendingPostConnectViewportSync == true)
+
+        // Reconciliation detects safe-area mismatch (1200x2320 vs full 402x874 @3x -> 1200x2608)
+        let reconcileNeeded = NativeVirtualAppSession.targetSpecForViewportReconciliation(
+            currentVideoSize: CGSize(width: 1200, height: 2320),
+            latestViewportPoints: CGSize(width: 402, height: 874),
+            scale: 3.0,
+            dpiMode: .autoTablet,
+            customDPI: nil,
+            maxLongEdge: VirtualDisplayResolutionCap.native.maxLongEdge,
+            isPad: false
+        )
+        #expect(reconcileNeeded?.width == 1200)
+        #expect(reconcileNeeded?.height == 2608)
+
+        // Once already aligned to 1200x2608, reconciliation returns nil (no redundant RESIZE_DISPLAY)
+        let alreadyAligned = NativeVirtualAppSession.targetSpecForViewportReconciliation(
+            currentVideoSize: CGSize(width: 1200, height: 2608),
+            latestViewportPoints: CGSize(width: 402, height: 874),
+            scale: 3.0,
+            dpiMode: .autoTablet,
+            customDPI: nil,
+            maxLongEdge: VirtualDisplayResolutionCap.native.maxLongEdge,
+            isPad: false
+        )
+        #expect(alreadyAligned == nil)
+    }
 }
