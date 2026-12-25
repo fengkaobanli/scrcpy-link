@@ -402,8 +402,13 @@ struct SessionCreateView: View {
                 footer: Text("Connecting automatically probes all LAN/mDNS endpoints concurrently and falls back to Tailscale only when enabled below. Successful connections never overwrite your original primary address.")
             ) {
                 ForEach(savedEndpoints) { ep in
-                    let isPrimary = ep.endpointKey == DeviceEndpointAddress.formatSerial(host: hostInput, port: portInput).lowercased()
-                    let isLastConnected = sessionModel.lastConnectedEndpoint?.lowercased() == ep.endpointKey
+                    let currentPrimaryTransport: EndpointTransport = useTailscale ? .tailscale : .lan
+                    let currentPrimaryHostKey = "\(currentPrimaryTransport.rawValue)::\(DeviceEndpointAddress.normalizeHost(hostInput).lowercased())"
+                    let isPrimary = ep.hostKey == currentPrimaryHostKey
+                    let isLastConnected: Bool = {
+                        guard let lastModel = sessionModel.lastConnectedEndpointModel else { return false }
+                        return lastModel.hostKey == ep.hostKey
+                    }()
 
                     HStack(spacing: 10) {
                         Image(systemName: ep.transport.symbolName)
@@ -1069,8 +1074,9 @@ struct SessionCreateView: View {
             source: source,
             lastSeenAt: Date()
         )
-        if let idx = savedEndpoints.firstIndex(where: { $0.id == ep.id }) {
-            savedEndpoints[idx] = savedEndpoints[idx].merged(with: ep)
+        // Same (transport, host): replace existing port in place so the same IP never duplicates
+        if let idx = savedEndpoints.firstIndex(where: { $0.hostKey == ep.hostKey }) {
+            savedEndpoints[idx] = savedEndpoints[idx].merged(with: ep, preferIncomingPort: true)
         } else {
             savedEndpoints.append(ep)
         }
@@ -1082,9 +1088,10 @@ struct SessionCreateView: View {
     }
 
     private func removeSavedEndpoint(_ endpoint: DeviceEndpoint) {
-        savedEndpoints.removeAll { $0.id == endpoint.id }
-        let currentPrimaryKey = DeviceEndpointAddress.formatSerial(host: hostInput, port: portInput).lowercased()
-        if endpoint.endpointKey == currentPrimaryKey, let next = savedEndpoints.first {
+        savedEndpoints.removeAll { $0.hostKey == endpoint.hostKey }
+        let currentPrimaryTransport: EndpointTransport = useTailscale ? .tailscale : .lan
+        let currentPrimaryHostKey = "\(currentPrimaryTransport.rawValue)::\(DeviceEndpointAddress.normalizeHost(hostInput).lowercased())"
+        if endpoint.hostKey == currentPrimaryHostKey, let next = savedEndpoints.first {
             let prefix = effectiveDeviceType == .vnc ? "vnc://" : "adb://"
             hostInput = "\(prefix)\(next.host)"
             portInput = String(next.port)
@@ -1303,9 +1310,15 @@ struct SessionCreateView: View {
     }
 
     private func syncInputsToSessionModel() {
-        // Preserve previous primary endpoint in `savedEndpoints` before changing primary so history is never lost
+        let newHostClean = DeviceEndpointAddress.normalizeHost(hostInput)
+        let newTransport: EndpointTransport = useTailscale ? .tailscale : .lan
+        let newPrimaryHostKey = "\(newTransport.rawValue)::\(newHostClean.lowercased())"
+
+        // If user switched primary to a DIFFERENT IP, keep the old IP in `savedEndpoints` so multi-IP history is preserved.
+        // If user only changed the port on the SAME IP, update that IP's single record in place (no duplicate rows).
         if let oldPrimary = sessionModel.primaryEndpoint,
-           !savedEndpoints.contains(where: { $0.id == oldPrimary.id }) {
+           oldPrimary.hostKey != newPrimaryHostKey,
+           !savedEndpoints.contains(where: { $0.hostKey == oldPrimary.hostKey }) {
             savedEndpoints.append(oldPrimary)
         }
 
@@ -1314,19 +1327,24 @@ struct SessionCreateView: View {
         sessionModel.useTailscale = useTailscale
         sessionModel.autoFallbackToTailscale = autoFallbackToTailscale
 
-        // Rebuild structured endpoints: put current primary first, keep all remaining saved endpoints
+        // Rebuild structured endpoints strictly deduplicated to 1 row per `(transport, host)`
         var finalEndpoints: [DeviceEndpoint] = []
-        if let newPrimary = sessionModel.primaryEndpoint {
-            if let existing = savedEndpoints.first(where: { $0.id == newPrimary.id }) {
-                finalEndpoints.append(newPrimary.merged(with: existing))
+        if let portNum = DeviceEndpointAddress.parseValidPort(portInput), !newHostClean.isEmpty {
+            let newPrimary = DeviceEndpoint(
+                host: newHostClean,
+                port: portNum,
+                transport: newTransport,
+                source: newTransport == .tailscale ? .tailscale : EndpointSource.from(discoverySource: sessionModel.discoverySource, transport: newTransport),
+                lastSeenAt: Date()
+            )
+            if let existing = savedEndpoints.first(where: { $0.hostKey == newPrimary.hostKey }) {
+                finalEndpoints.append(existing.merged(with: newPrimary, preferIncomingPort: true))
             } else {
                 finalEndpoints.append(newPrimary)
             }
         }
         for ep in savedEndpoints where ep.isValid {
-            if let idx = finalEndpoints.firstIndex(where: { $0.id == ep.id }) {
-                finalEndpoints[idx] = finalEndpoints[idx].merged(with: ep)
-            } else {
+            if !finalEndpoints.contains(where: { $0.hostKey == ep.hostKey }) {
                 finalEndpoints.append(ep)
             }
         }

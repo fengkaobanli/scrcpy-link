@@ -116,8 +116,14 @@ public struct DeviceEndpoint: Codable, Identifiable, Equatable, Hashable, Sendab
         self.lastSeenAt = lastSeenAt
     }
 
+    /// Stable per-IP identity key (`transport::normalizedHost`), ensuring one physical IP
+    /// never accumulates duplicate historical port rows under the same transport.
+    public var hostKey: String {
+        "\(transport.rawValue)::\(host.lowercased())"
+    }
+
     public var id: String {
-        "\(transport.rawValue)::\(formattedSerial.lowercased())"
+        hostKey
     }
 
     public var formattedSerial: String {
@@ -132,11 +138,49 @@ public struct DeviceEndpoint: Codable, Identifiable, Equatable, Hashable, Sendab
         !host.isEmpty && port >= 1 && port <= 65535
     }
 
-    /// Merges metadata from `other` referring to the same `host:port` (and transport).
-    public func merged(with other: DeviceEndpoint) -> DeviceEndpoint {
+    /// Merges metadata from `other` referring to the same `(transport, host)` (even if `port` changed
+    /// because Android Wireless Debugging rotated its dynamic port). Always yields ONE record with
+    /// the fresher port and combined timestamps.
+    public func merged(with other: DeviceEndpoint, preferIncomingPort: Bool = true) -> DeviceEndpoint {
         let mergedTransport: EndpointTransport = (self.transport == .tailscale || other.transport == .tailscale) ? .tailscale : .lan
+        let chooseOtherPort: Bool = {
+            if self.port == other.port { return false }
+            // Prefer whichever endpoint has a newer successful connection timestamp
+            if let a = self.lastSuccessAt, let b = other.lastSuccessAt, a != b {
+                return b > a
+            }
+            if other.lastSuccessAt != nil && self.lastSuccessAt == nil {
+                // If `self` was observed MORE recently than `other`'s historical success (e.g. fresh mDNS rotation), keep `self`'s fresher port!
+                if let aSeen = self.lastSeenAt, let bSuccess = other.lastSuccessAt, aSeen > bSuccess {
+                    return false
+                }
+                return true
+            }
+            if self.lastSuccessAt != nil && other.lastSuccessAt == nil {
+                if let bSeen = other.lastSeenAt, let aSuccess = self.lastSuccessAt, bSeen > aSuccess {
+                    return true
+                }
+                return false
+            }
+            // Otherwise prefer whichever endpoint was seen more recently (e.g. fresh mDNS port rotation)
+            if let a = self.lastSeenAt, let b = other.lastSeenAt, a != b {
+                return b > a
+            }
+            if other.lastSeenAt != nil && self.lastSeenAt == nil {
+                return true
+            }
+            if self.lastSeenAt != nil && other.lastSeenAt == nil {
+                return preferIncomingPort
+            }
+            return preferIncomingPort
+        }()
+
+        let chosenPort = chooseOtherPort ? other.port : self.port
         let mergedSource: EndpointSource = {
             if mergedTransport == .tailscale { return .tailscale }
+            if self.port != other.port {
+                return chooseOtherPort ? other.source : self.source
+            }
             return other.source.specificityRank >= self.source.specificityRank ? other.source : self.source
         }()
         let newestSuccess: Date? = {
@@ -157,12 +201,86 @@ public struct DeviceEndpoint: Codable, Identifiable, Equatable, Hashable, Sendab
         }()
         return DeviceEndpoint(
             host: self.host.isEmpty ? other.host : self.host,
-            port: self.port,
+            port: chosenPort,
             transport: mergedTransport,
             source: mergedSource,
             lastSuccessAt: newestSuccess,
             lastSeenAt: newestSeen
         )
+    }
+}
+
+/// Pure deduplicator enforcing the "1 record per (transport, normalizedHost)" rule across
+/// persistence, legacy migration, consolidation, and UI display.
+public enum DeviceEndpointDeduplicator {
+    /// Collapses any endpoints sharing `(transport, host.lowercased())` into a single entry,
+    /// picking the best/freshest port (`live > newer lastSuccessAt > newer lastSeenAt > higher source specificity > primary`).
+    public static func deduplicateByHost(
+        _ endpoints: [DeviceEndpoint],
+        liveHostKeys: Set<String> = [],
+        preferredPrimaryHostKey: String? = nil
+    ) -> [DeviceEndpoint] {
+        var order: [String] = []
+        var bestByHostKey: [String: DeviceEndpoint] = [:]
+
+        for ep in endpoints where ep.isValid {
+            let key = ep.hostKey
+            if let existing = bestByHostKey[key] {
+                let preferIncoming = shouldPreferIncoming(
+                    incoming: ep,
+                    over: existing,
+                    isLiveKey: liveHostKeys.contains(key),
+                    isPrimaryKey: preferredPrimaryHostKey == key
+                )
+                bestByHostKey[key] = existing.merged(with: ep, preferIncomingPort: preferIncoming)
+            } else {
+                order.append(key)
+                bestByHostKey[key] = ep
+            }
+        }
+        return order.compactMap { bestByHostKey[$0] }
+    }
+
+    private static func shouldPreferIncoming(
+        incoming: DeviceEndpoint,
+        over existing: DeviceEndpoint,
+        isLiveKey: Bool,
+        isPrimaryKey: Bool
+    ) -> Bool {
+        if incoming.port == existing.port { return false }
+        // Newer successful connection wins
+        if let incS = incoming.lastSuccessAt, let exS = existing.lastSuccessAt, incS != exS {
+            return incS > exS
+        }
+        if incoming.lastSuccessAt != nil && existing.lastSuccessAt == nil {
+            // Unless existing is a live fresher mDNS advertisement newer than the old success
+            if let exSeen = existing.lastSeenAt, let incS = incoming.lastSuccessAt, exSeen > incS, isLiveKey {
+                return false
+            }
+            return true
+        }
+        if existing.lastSuccessAt != nil && incoming.lastSuccessAt == nil {
+            if let incSeen = incoming.lastSeenAt, let exS = existing.lastSuccessAt, incSeen > exS {
+                return true
+            }
+            return false
+        }
+        // Newer seen timestamp wins (e.g. rotated wireless debugging port)
+        if let incSeen = incoming.lastSeenAt, let exSeen = existing.lastSeenAt, incSeen != exSeen {
+            return incSeen > exSeen
+        }
+        if incoming.lastSeenAt != nil && existing.lastSeenAt == nil {
+            return true
+        }
+        if existing.lastSeenAt != nil && incoming.lastSeenAt == nil {
+            return false
+        }
+        // Higher source specificity (e.g. mdnsTLS > manual) wins
+        if incoming.source.specificityRank != existing.source.specificityRank {
+            return incoming.source.specificityRank > existing.source.specificityRank
+        }
+        // Tie-breaker: keep earlier entry (which preserves primary or newest-first legacy order)
+        return !isPrimaryKey && false
     }
 }
 
@@ -410,16 +528,19 @@ final class DeviceEndpointResolver: @unchecked Sendable {
 
     // MARK: - Pure Candidate Collection (Strictly No Speculative :5555 Guessing)
 
-    /// Aggregates ONLY:
-    /// 1. Live discovered LAN/mDNS endpoints matching this physical device (all resolved NICs/ports).
-    /// 2. All saved endpoints on the session (original primary + merged LAN/Tailscale endpoints).
+    /// Aggregates probe candidates for connection resolution:
+    /// 1. Live discovered LAN/mDNS endpoints matching this physical device (including both TLS + 5555 if both are live right now).
+    /// 2. All saved per-IP endpoints on the session (original primary + merged LAN/Tailscale endpoints).
     /// Deliberately NEVER fabricates speculative `:5555` endpoints that were neither saved nor discovered.
     static func collectCandidates(
         for session: ScrcpySessionModel,
         discoveredEndpoints: [DeviceEndpoint]
     ) -> [DeviceCandidateEntry] {
-        let primaryKey = session.primaryEndpoint?.endpointKey
-        let lastConnectedKey = session.lastConnectedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let primaryHostKey = session.primaryEndpoint?.hostKey
+        let lastConnectedHostKey = session.lastConnectedEndpointModel?.hostKey
+            ?? session.lastConnectedEndpoint.flatMap { DeviceEndpointAddress.parseEndpointString($0) }.map {
+                "\((DeviceEndpointAddress.looksLikeTailscaleHost($0.host) ? EndpointTransport.tailscale : EndpointTransport.lan).rawValue)::\($0.host.lowercased())"
+            }
 
         var orderedKeys: [String] = []
         var endpointMap: [String: DeviceEndpoint] = [:]
@@ -427,15 +548,17 @@ final class DeviceEndpointResolver: @unchecked Sendable {
 
         func ingest(_ ep: DeviceEndpoint, isLive: Bool) {
             guard ep.isValid else { return }
-            let key = ep.id
-            if let existing = endpointMap[key] {
-                endpointMap[key] = existing.merged(with: ep)
+            // Probe list allows testing both a live rotated port AND a saved port on the same IP
+            // during connection racing, while persistence & UI display strictly collapse to 1 row per IP.
+            let probeKey = "\(ep.transport.rawValue)::\(ep.endpointKey)"
+            if let existing = endpointMap[probeKey] {
+                endpointMap[probeKey] = existing.merged(with: ep, preferIncomingPort: false)
             } else {
-                orderedKeys.append(key)
-                endpointMap[key] = ep
+                orderedKeys.append(probeKey)
+                endpointMap[probeKey] = ep
             }
             if isLive {
-                liveKeys.insert(key)
+                liveKeys.insert(probeKey)
             }
         }
 
@@ -446,15 +569,15 @@ final class DeviceEndpointResolver: @unchecked Sendable {
             }
         }
 
-        // 2. All saved endpoints (original primary + merged LAN & Tailscale endpoints)
+        // 2. All saved endpoints (already deduplicated to 1 entry per (transport, host))
         for ep in session.allSavedEndpoints {
             ingest(ep, isLive: false)
         }
 
         let entries: [DeviceCandidateEntry] = orderedKeys.compactMap { key in
             guard let ep = endpointMap[key] else { return nil }
-            let isPrimary = (primaryKey != nil && ep.endpointKey == primaryKey)
-            let isLast = (lastConnectedKey != nil && ep.endpointKey == lastConnectedKey)
+            let isPrimary = (primaryHostKey != nil && ep.hostKey == primaryHostKey)
+            let isLast = (lastConnectedHostKey != nil && ep.hostKey == lastConnectedHostKey)
             return DeviceCandidateEntry(
                 endpoint: ep,
                 isLiveDiscovered: liveKeys.contains(key),
@@ -476,6 +599,50 @@ final class DeviceEndpointResolver: @unchecked Sendable {
             }
             return lhs.endpoint.formattedSerial < rhs.endpoint.formattedSerial
         }
+    }
+
+    /// Aggregates UI-facing endpoints with STRICT 1-row-per-(transport, normalizedHost) deduplication:
+    /// same IP across different ports ALWAYS collapses to a single row (preferring live mDNS port > latest saved port).
+    static func collectDisplayEndpoints(
+        for session: ScrcpySessionModel,
+        discoveredEndpoints: [DeviceEndpoint]
+    ) -> [DeviceCandidateEntry] {
+        let probeEntries = collectCandidates(for: session, discoveredEndpoints: discoveredEndpoints)
+        var order: [String] = []
+        var bestByHostKey: [String: DeviceCandidateEntry] = [:]
+
+        for entry in probeEntries {
+            let key = entry.endpoint.hostKey
+            if let existing = bestByHostKey[key] {
+                // `probeEntries` is already sorted highest-priority first (live mDNS > last connected > primary),
+                // so strictly preserve `existing`'s winning port & source while merging timestamps and role flags.
+                var winner = existing.endpoint
+                if let otherSuccess = entry.endpoint.lastSuccessAt {
+                    if let curSuccess = winner.lastSuccessAt {
+                        winner.lastSuccessAt = max(curSuccess, otherSuccess)
+                    } else {
+                        winner.lastSuccessAt = otherSuccess
+                    }
+                }
+                if let otherSeen = entry.endpoint.lastSeenAt {
+                    if let curSeen = winner.lastSeenAt {
+                        winner.lastSeenAt = max(curSeen, otherSeen)
+                    } else {
+                        winner.lastSeenAt = otherSeen
+                    }
+                }
+                bestByHostKey[key] = DeviceCandidateEntry(
+                    endpoint: winner,
+                    isLiveDiscovered: existing.isLiveDiscovered || entry.isLiveDiscovered,
+                    isPrimaryOriginal: existing.isPrimaryOriginal || entry.isPrimaryOriginal,
+                    isLastConnected: existing.isLastConnected || entry.isLastConnected
+                )
+            } else {
+                order.append(key)
+                bestByHostKey[key] = entry
+            }
+        }
+        return order.compactMap { bestByHostKey[$0] }
     }
 
     private static func priorityScore(_ entry: DeviceCandidateEntry) -> Int {
@@ -739,7 +906,9 @@ final class DeviceEndpointResolver: @unchecked Sendable {
         }
 
         // Stage 4: All automatic candidates failed -> hand over to manual endpoint selection UI!
-        let orderedDiagnostics: [EndpointProbeDiagnostic] = allCandidates.map { entry in
+        // Collapse to strictly 1 row per (transport, host) so the user never sees duplicate rows for the same IP.
+        let displayCandidates = Self.collectDisplayEndpoints(for: session, discoveredEndpoints: discovered)
+        let orderedDiagnostics: [EndpointProbeDiagnostic] = displayCandidates.map { entry in
             diagnosticsByID[entry.endpoint.id] ?? EndpointProbeDiagnostic(
                 endpoint: entry.endpoint,
                 isLiveDiscovered: entry.isLiveDiscovered,
@@ -954,7 +1123,11 @@ final class DeviceEndpointResolver: @unchecked Sendable {
         var bestEntry: (endpoint: DeviceEndpoint, rtt: Double, isLive: Bool)? = nil
         for (entry, rtt) in results {
             guard let rtt else { continue }
-            map[entry.endpoint.id] = rtt
+            if let prev = map[entry.endpoint.id] {
+                map[entry.endpoint.id] = min(prev, rtt)
+            } else {
+                map[entry.endpoint.id] = rtt
+            }
             if let currentBest = bestEntry {
                 if entry.isLiveDiscovered && !currentBest.isLive {
                     bestEntry = (entry.endpoint, rtt, entry.isLiveDiscovered)

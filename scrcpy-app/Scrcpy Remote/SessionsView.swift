@@ -1910,21 +1910,33 @@ private struct SessionHomeCardView: View {
         session.brandProfile
     }
 
+    /// Strictly 1 row per `(transport, normalizedHost)` for clean card display & count badge.
     private var allMergedEndpoints: [DeviceCandidateEntry] {
-        DeviceEndpointResolver.collectCandidates(
+        DeviceEndpointResolver.collectDisplayEndpoints(
             for: session.sessionModel,
             discoveredEndpoints: discoveryService.activeDiscoveredEndpoints(for: session.sessionModel)
         )
     }
 
     private var preferredPreviewEndpoint: DeviceEndpoint? {
-        session.sessionModel.preferredDisplayEndpoint ?? allMergedEndpoints.first?.endpoint
+        if let preferred = session.sessionModel.preferredDisplayEndpoint {
+            // If the preview IP currently has a live rotated mDNS port, surface that latest port cleanly
+            if let liveUpdated = allMergedEndpoints.first(where: { $0.endpoint.hostKey == preferred.hostKey })?.endpoint {
+                return liveUpdated
+            }
+            return preferred
+        }
+        return allMergedEndpoints.first?.endpoint
+    }
+
+    private var previewDisplayAddress: String {
+        preferredPreviewEndpoint?.formattedSerial ?? session.addressDisplay
     }
 
     private var isPreviewEndpointOnline: Bool {
         guard let ep = preferredPreviewEndpoint else { return latencyMs != nil }
         if endpointLatencies[ep.id] != nil { return true }
-        return allMergedEndpoints.first(where: { $0.endpoint.id == ep.id })?.isLiveDiscovered == true
+        return allMergedEndpoints.first(where: { $0.endpoint.hostKey == ep.hostKey })?.isLiveDiscovered == true
     }
 
     private var relativeLastConnectedText: String? {
@@ -2331,7 +2343,7 @@ private struct SessionHomeCardView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(previewTransport == .tailscale ? .indigo : .secondary)
 
-                Text(session.addressDisplay)
+                Text(previewDisplayAddress)
                     .font(.caption.monospaced())
                     .foregroundColor(.primary.opacity(0.86))
                     .lineLimit(1)

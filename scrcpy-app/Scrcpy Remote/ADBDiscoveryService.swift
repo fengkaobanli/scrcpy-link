@@ -573,37 +573,54 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
             }
     }
 
-    /// Deduplicated LAN ADB devices grouped by canonical device key (fallback: host IP),
-    /// preferring TLS Connect > legacy mDNS > port 5555 so one phone never shows multiple rows,
-    /// while preserving ALL resolved IPv4/IPv6 & alternate port endpoints.
+    /// Deduplicated LAN ADB devices grouped by canonical device key (fallback: normalized IP host),
+    /// preferring TLS Connect > legacy mDNS > port 5555 so one phone never shows multiple rows.
+    /// Same-IP different ports collapse into the single winning port; only distinct NIC IPs appear in `alternateEndpoints`.
     var connectableDevices: [DiscoveredADBService] {
         let sorted = connectableServices
-        var grouped: [String: DiscoveredADBService] = [:]
-        var orderedKeys: [String] = []
+        var grouped: [DiscoveredADBService] = []
+
+        func hostSet(for svc: DiscoveredADBService) -> Set<String> {
+            Set(svc.structuredEndpoints.map { $0.host.lowercased() })
+        }
+
+        func canMergeInto(_ existing: DiscoveredADBService, incoming: DiscoveredADBService) -> Bool {
+            if let k1 = existing.canonicalDeviceKey, let k2 = incoming.canonicalDeviceKey {
+                return k1 == k2
+            }
+            // No canonical key conflict -> merge if they share any normalized LAN IP (handles mDNS service/port rotation)
+            let h1 = hostSet(for: existing)
+            let h2 = hostSet(for: incoming)
+            return !h1.isEmpty && !h1.isDisjoint(with: h2)
+        }
 
         for service in sorted {
-            let key = service.canonicalDeviceKey ?? "host:\(service.host.lowercased())"
-            if var existing = grouped[key] {
-                var seen = Set(([existing.endpointDisplay] + existing.alternateEndpoints).map { $0.lowercased() })
-                for ep in service.allEndpointDisplays {
-                    let lower = ep.lowercased()
-                    if seen.insert(lower).inserted {
-                        existing.alternateEndpoints.append(ep)
+            if let idx = grouped.firstIndex(where: { canMergeInto($0, incoming: service) }) {
+                var existing = grouped[idx]
+                var seenHosts = Set(existing.structuredEndpoints.map { $0.host.lowercased() })
+                for ep in service.structuredEndpoints {
+                    let hostLower = ep.host.lowercased()
+                    // Same IP with a different port is collapsed (keep the higher-priority winning port on `existing`).
+                    // Only distinct NIC IPs are added to `alternateEndpoints`.
+                    if seenHosts.insert(hostLower).inserted {
+                        existing.alternateEndpoints.append(ep.formattedSerial)
                     }
                 }
                 if existing.adbGUID == nil, let g = service.adbGUID {
                     existing.adbGUID = g
                 }
-                grouped[key] = existing
+                grouped[idx] = existing
             } else {
                 var copy = service
-                var seen = Set([copy.endpointDisplay.lowercased()])
-                copy.alternateEndpoints = copy.alternateEndpoints.filter { seen.insert($0.lowercased()).inserted }
-                grouped[key] = copy
-                orderedKeys.append(key)
+                var seenHosts = Set([DeviceEndpointAddress.normalizeHost(copy.host).lowercased()])
+                copy.alternateEndpoints = copy.alternateEndpoints.filter { raw in
+                    guard let parsed = DeviceEndpointAddress.parseEndpointString(raw) else { return false }
+                    return seenHosts.insert(parsed.host.lowercased()).inserted
+                }
+                grouped.append(copy)
             }
         }
-        return orderedKeys.compactMap { grouped[$0] }
+        return grouped
     }
 
     /// Connectable LAN devices that are NOT yet saved to the user's persistent list.
@@ -614,14 +631,18 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         }
     }
 
-    /// Returns the saved session matching a discovered LAN service by canonical device key first,
-    /// then mDNS service name, then any saved endpoint matching host+port (including merged Tailscale cards).
+    /// Returns the saved session matching a discovered LAN service by:
+    /// 1. Canonical device key
+    /// 2. Bonjour/mDNS service name
+    /// 3. Same normalized LAN IP (handles Android rotating mDNS service names & ports,
+    ///    strictly guarded so two devices with different non-nil canonical keys never collide).
     func matchingSavedSession(
         for service: DiscoveredADBService,
         in sessions: [ScrcpySessionModel]
     ) -> ScrcpySessionModel? {
         let adbSessions = sessions.filter { $0.deviceType == .adb }
-        if let key = service.canonicalDeviceKey,
+        let serviceKey = service.canonicalDeviceKey
+        if let key = serviceKey,
            let matched = adbSessions.first(where: { $0.isSamePhysicalDevice(as: key) }) {
             return matched
         }
@@ -632,9 +653,16 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
            }) {
             return matched
         }
-        let serviceEndpointsLower = Set(service.allEndpointDisplays.map { $0.lowercased() })
+        let serviceHosts = Set(service.structuredEndpoints.map { $0.host.lowercased() })
         return adbSessions.first(where: { session in
-            session.allSavedEndpoints.contains(where: { serviceEndpointsLower.contains($0.endpointKey) })
+            if let sKey = serviceKey, !sKey.isEmpty,
+               let eKey = session.effectiveCanonicalDeviceKey, !eKey.isEmpty,
+               sKey != eKey {
+                return false
+            }
+            return session.allSavedEndpoints.contains(where: {
+                $0.transport == .lan && serviceHosts.contains($0.host.lowercased())
+            })
         })
     }
 
@@ -655,19 +683,24 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
 
         var matchedServices: [DiscoveredADBService] = []
         for svc in services {
+            let svcKey = svc.canonicalDeviceKey ?? knownIdentityByEndpoint[svc.endpointDisplay.lowercased()]?.canonicalDeviceKey
+            // Never cross-match two distinct physical devices with conflicting canonical keys
+            if let sKey = sessionKey, !sKey.isEmpty,
+               let dKey = svcKey, !dKey.isEmpty,
+               sKey != dKey {
+                continue
+            }
+
             var isMatch = false
-            if let key = sessionKey {
-                if svc.canonicalDeviceKey == key ||
-                   knownIdentityByEndpoint[svc.endpointDisplay.lowercased()]?.canonicalDeviceKey == key {
-                    isMatch = true
-                }
+            if let key = sessionKey, svcKey == key {
+                isMatch = true
             }
             if !isMatch && !serviceLower.isEmpty &&
                svc.serviceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == serviceLower {
                 isMatch = true
             }
             if !isMatch {
-                // Fallback match by same LAN IP host (helps manually saved sessions without serial yet)
+                // Fallback match by same LAN IP host (handles rotated mDNS service names & ports)
                 let svcHosts = Set(svc.structuredEndpoints.map { $0.host.lowercased() })
                 if !savedLANHosts.isDisjoint(with: svcHosts) {
                     isMatch = true
@@ -678,14 +711,17 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
             }
         }
 
+        // Keep probe-level uniqueness by (transport, host:port) so live TLS + live 5555 can both be probed,
+        // while persistence and UI display strictly deduplicate to 1 row per (transport, host).
         var result: [DeviceEndpoint] = []
-        var indexByID: [String: Int] = [:]
+        var indexBySerialKey: [String: Int] = [:]
         for svc in matchedServices {
             for ep in svc.structuredEndpoints {
-                if let idx = indexByID[ep.id] {
-                    result[idx] = result[idx].merged(with: ep)
+                let serialKey = "\(ep.transport.rawValue)::\(ep.endpointKey)"
+                if let idx = indexBySerialKey[serialKey] {
+                    result[idx] = result[idx].merged(with: ep, preferIncomingPort: false)
                 } else {
-                    indexByID[ep.id] = result.count
+                    indexBySerialKey[serialKey] = result.count
                     result.append(ep)
                 }
             }
@@ -696,7 +732,8 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
     /// Returns the primary currently online LAN endpoint matching a saved device card, if any.
     func activeDiscoveredEndpoint(for session: ScrcpySessionModel) -> DiscoveredADBService? {
         guard session.deviceType == .adb else { return nil }
-        if let key = session.effectiveCanonicalDeviceKey,
+        let sessionKey = session.effectiveCanonicalDeviceKey
+        if let key = sessionKey,
            let byKey = connectableDevices.first(where: {
                $0.canonicalDeviceKey == key ||
                (knownIdentityByEndpoint[$0.endpointDisplay.lowercased()]?.canonicalDeviceKey == key)
@@ -716,6 +753,11 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
                 .map { $0.host.lowercased() }
         )
         return connectableDevices.first(where: { svc in
+            if let sKey = sessionKey, !sKey.isEmpty,
+               let dKey = svc.canonicalDeviceKey, !dKey.isEmpty,
+               sKey != dKey {
+                return false
+            }
             let svcHosts = Set(svc.structuredEndpoints.map { $0.host.lowercased() })
             return !savedLANHosts.isDisjoint(with: svcHosts)
         })
@@ -1437,10 +1479,29 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
 
     private func registerResolvedServiceOnMain(_ service: DiscoveredADBService) {
         var enriched = service
-        let hostLower = service.host.lowercased()
+        let hostLower = DeviceEndpointAddress.normalizeHost(service.host).lowercased()
         if enriched.adbGUID == nil, let cachedGUID = knownGUIDByHost[hostLower] {
             enriched.adbGUID = cachedGUID
         }
+
+        // When Android Wireless Debugging rotates its mDNS service name or random port on the same IP,
+        // evict any stale mDNS entry of the same kind on the same IP (unless canonical keys conflict)
+        // so zombie random ports never linger in discovery lists.
+        if enriched.kind == .tlsConnect || enriched.kind == .legacyMDNS {
+            let newKey = enriched.canonicalDeviceKey
+            let staleIDs = servicesByKey.compactMap { (key, existing) -> String? in
+                guard key != enriched.id, existing.kind == enriched.kind else { return nil }
+                if let nk = newKey, let ek = existing.canonicalDeviceKey, nk != ek {
+                    return nil
+                }
+                let existingHost = DeviceEndpointAddress.normalizeHost(existing.host).lowercased()
+                return existingHost == hostLower ? key : nil
+            }
+            for staleID in staleIDs {
+                servicesByKey.removeValue(forKey: staleID)
+            }
+        }
+
         servicesByKey[enriched.id] = enriched
         let mdnsHosts = Set(
             servicesByKey.values

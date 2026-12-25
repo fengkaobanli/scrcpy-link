@@ -345,4 +345,150 @@ struct MultiIPEndpointResolutionTests {
         #expect(dict["hostReal"] as? String == "127.0.0.1")
         #expect(dict["port"] as? String == "20456")
     }
+
+    // MARK: - 9. Same-IP Different Ports Strictly Collapse to 1 Entry (Per (transport, host))
+
+    @Test func sameIPDifferentPorts_collapseStrictlyToSingleLatestEndpoint() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let session = ScrcpySessionModel(host: "adb://192.168.1.50", port: "38123", sessionName: "OnePlus")
+
+        session.upsertEndpoint(
+            DeviceEndpoint(host: "192.168.1.50", port: 41289, transport: .lan, source: .mdnsTLS, lastSeenAt: t0.addingTimeInterval(10)),
+            promotePrimary: false
+        )
+        session.upsertEndpoint(
+            DeviceEndpoint(host: "192.168.1.50", port: 5555, transport: .lan, source: .lan5555, lastSeenAt: t0.addingTimeInterval(20)),
+            promotePrimary: false
+        )
+        session.upsertEndpoint(
+            DeviceEndpoint(host: "192.168.1.50", port: 44901, transport: .lan, source: .mdnsTLS, lastSeenAt: t0.addingTimeInterval(30)),
+            promotePrimary: false
+        )
+
+        let saved = session.allSavedEndpoints
+        #expect(saved.count == 1)
+        #expect(saved.first?.host == "192.168.1.50")
+        #expect(saved.first?.port == 44901)
+        #expect(saved.first?.source == .mdnsTLS)
+        #expect(session.normalizedKnownEndpoints == ["192.168.1.50:44901"])
+    }
+
+    @Test func differentIPs_homeCompanyAndTailscaleEachKeepSingleEntry() {
+        let now = Date()
+        let session = ScrcpySessionModel(host: "adb://192.168.1.50", port: "38123", sessionName: "Daily Phone")
+        session.upsertEndpoint(
+            DeviceEndpoint(host: "10.0.2.88", port: 41000, transport: .lan, source: .mdnsTLS, lastSeenAt: now),
+            promotePrimary: false
+        )
+        session.upsertEndpoint(
+            DeviceEndpoint(host: "100.77.88.99", port: 5555, transport: .tailscale, source: .tailscale, lastSeenAt: now),
+            promotePrimary: false
+        )
+        // Rotate port on the home IP -> total unique IPs must stay 3!
+        session.upsertEndpoint(
+            DeviceEndpoint(host: "192.168.1.50", port: 45123, transport: .lan, source: .mdnsTLS, lastSeenAt: now.addingTimeInterval(60)),
+            promotePrimary: false
+        )
+
+        #expect(session.allSavedEndpoints.count == 3)
+        let display = DeviceEndpointResolver.collectDisplayEndpoints(for: session, discoveredEndpoints: [])
+        #expect(display.count == 3)
+        #expect(display.contains { $0.endpoint.host == "192.168.1.50" && $0.endpoint.port == 45123 })
+        #expect(display.contains { $0.endpoint.host == "10.0.2.88" && $0.endpoint.port == 41000 })
+        #expect(display.contains { $0.endpoint.host == "100.77.88.99" && $0.endpoint.port == 5555 && $0.endpoint.transport == .tailscale })
+    }
+
+    @Test func legacyMigration_cleansDuplicateZombiePortsOnSameIP() throws {
+        let id = UUID()
+        let jsonObject: [String: Any] = [
+            "id": id.uuidString,
+            "host": "adb://192.168.1.50",
+            "port": "44901",
+            "sessionName": "Legacy Zombie Ports",
+            "useTailscale": false,
+            "knownEndpoints": [
+                "192.168.1.50:44901",
+                "192.168.1.50:41289",
+                "192.168.1.50:38123",
+                "192.168.1.50:5555",
+                "10.0.0.88:42000",
+                "10.0.0.88:39000"
+            ],
+            "vncOptions": [:],
+            "adbOptions": [:]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: jsonObject)
+        let decoded = try JSONDecoder().decode(ScrcpySessionModel.self, from: data)
+
+        #expect(decoded.allSavedEndpoints.count == 2)
+        #expect(decoded.allSavedEndpoints.contains { $0.host == "192.168.1.50" && $0.port == 44901 })
+        #expect(decoded.allSavedEndpoints.contains { $0.host == "10.0.0.88" && $0.port == 42000 })
+    }
+
+    @Test func sameIPDifferentMDNSServiceNames_mergeAndGuardConflictingCanonicalKeys() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Case A: Same IP, rotated mDNS service name & port (one lacks canonical key) -> MUST merge to 1 card & 1 IP row!
+        let savedManual = ScrcpySessionModel(host: "adb://192.168.1.50", port: "38123", sessionName: "My Android")
+        savedManual.hasCustomSessionName = true
+        savedManual.discoveryServiceName = "adb-OLD-service"
+        savedManual.lastConnectedAt = t0
+
+        let rotatedMDNS = ScrcpySessionModel(host: "adb://192.168.1.50", port: "44901", sessionName: "")
+        rotatedMDNS.discoverySource = "mdns_tls"
+        rotatedMDNS.discoveryServiceName = "adb-SER999-new999"
+        rotatedMDNS.deviceCanonicalKey = "serial:ser999"
+        rotatedMDNS.lastConnectedAt = t0.addingTimeInterval(120)
+
+        let mergedResult = SessionDeviceIdentityOperations.consolidate([savedManual, rotatedMDNS])
+        #expect(mergedResult.didMerge == true)
+        #expect(mergedResult.sessions.count == 1)
+        #expect(mergedResult.sessions[0].sessionName == "My Android")
+        #expect(mergedResult.sessions[0].allSavedEndpoints.count == 1)
+        #expect(mergedResult.sessions[0].allSavedEndpoints[0].formattedSerial == "192.168.1.50:44901")
+
+        // Case B: Two physical devices with DIFFERENT canonical keys happen to share the same DHCP IP -> MUST NOT merge!
+        let phoneA = ScrcpySessionModel(host: "adb://192.168.1.50", port: "5555", sessionName: "Phone A")
+        phoneA.deviceCanonicalKey = "serial:phone_a"
+        let phoneB = ScrcpySessionModel(host: "adb://192.168.1.50", port: "44901", sessionName: "Phone B")
+        phoneB.deviceCanonicalKey = "serial:phone_b"
+
+        let guardedResult = SessionDeviceIdentityOperations.consolidate([phoneA, phoneB])
+        #expect(guardedResult.sessions.count == 2)
+
+        // matchingSavedSession must also respect canonical key conflict guard
+        let discoveredForB = DiscoveredADBService(
+            kind: .tlsConnect,
+            serviceName: "adb-PHONE_B-xyz123",
+            host: "192.168.1.50",
+            port: 46000,
+            txtRecord: [:],
+            discoveredAt: Date()
+        )
+        let matched = ADBDiscoveryService.shared.matchingSavedSession(for: discoveredForB, in: [phoneA])
+        #expect(matched == nil)
+    }
+
+    @Test func displayEndpoints_prefersLiveRotatedMDNSPortOverOlderSavedPortOnSameIP() {
+        let yesterday = Date().addingTimeInterval(-86_400)
+        let now = Date()
+        let session = ScrcpySessionModel(host: "adb://192.168.1.50", port: "38123", sessionName: "OnePlus")
+        session.recordSuccessfulEndpoint(
+            DeviceEndpoint(host: "192.168.1.50", port: 38123, transport: .lan, source: .mdnsTLS),
+            at: yesterday
+        )
+
+        let liveRotated = DeviceEndpoint(
+            host: "192.168.1.50",
+            port: 44901,
+            transport: .lan,
+            source: .mdnsTLS,
+            lastSeenAt: now
+        )
+        let display = DeviceEndpointResolver.collectDisplayEndpoints(for: session, discoveredEndpoints: [liveRotated])
+        #expect(display.count == 1)
+        #expect(display[0].endpoint.formattedSerial == "192.168.1.50:44901")
+        #expect(display[0].isLiveDiscovered == true)
+        #expect(display[0].isLastConnected == true)
+    }
 }
