@@ -217,6 +217,18 @@ struct NearbyADBDevicesSheet: View {
                         MetadataCapsuleTag(NSLocalizedString("Saved", comment: "LAN device already saved badge"), tint: .accentColor)
                     }
                 }
+
+                if !service.alternateEndpoints.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(service.alternateEndpoints, id: \.self) { alt in
+                            Text(alt)
+                                .font(.caption2.monospaced())
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.top, 1)
+                }
             }
 
             Spacer(minLength: 6)

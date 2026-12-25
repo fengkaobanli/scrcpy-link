@@ -1363,12 +1363,22 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         )
 
         Task {
-            // Resolve Tailscale forwarded address if the saved session uses Tailscale
-            var effectiveSerial = payloadCopy.serial
-            if payloadCopy.useTailscale,
-               let savedModel = SessionManager.shared.getSession(id: payloadCopy.sessionID),
-               let netInfo = await SessionNetworking.shared.getConnectionInfo(for: savedModel) {
-                effectiveSerial = "\(netInfo.host):\(netInfo.port)"
+            // Resolve best reachable endpoint (LAN/mDNS multi-IP or optional Tailscale fallback) via unified resolver
+            var effectiveSerial = DeviceEndpointAddress.formatSerial(host: payloadCopy.host, port: payloadCopy.port)
+            let lookupModel: ScrcpySessionModel = {
+                if let savedModel = SessionManager.shared.getSession(id: payloadCopy.sessionID) {
+                    return savedModel
+                }
+                let temp = ScrcpySessionModel(host: "adb://\(payloadCopy.host)", port: payloadCopy.port, sessionName: payloadCopy.deviceDisplayName)
+                temp.id = payloadCopy.sessionID
+                temp.useTailscale = payloadCopy.useTailscale
+                return temp
+            }()
+            if let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: lookupModel) {
+                effectiveSerial = resolved.serial
+            } else if payloadCopy.useTailscale,
+                      let netInfo = await SessionNetworking.shared.getConnectionInfo(for: lookupModel) {
+                effectiveSerial = DeviceEndpointAddress.formatSerial(host: netInfo.host, port: netInfo.port)
             }
             guard self.isGenerationActive(activeGeneration) else { return }
             self.resolvedSerial = effectiveSerial

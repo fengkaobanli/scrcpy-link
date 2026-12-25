@@ -407,24 +407,29 @@ public struct MultiWindowAndLauncherSettingsView: View {
     private func checkEcosystemStatus(for session: ScrcpySessionModel) {
         isCheckingEcosystem = true
         ecosystemActionNote = nil
-        let serial = "\(session.hostReal):\(session.port)"
-        let host = session.hostReal
-        DispatchQueue.global(qos: .userInitiated).async {
-            let adb = ADBClient.shared()
-            guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
+        Task {
+            let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
+            let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
+            let host = resolved?.endpoint.host ?? DeviceEndpointAddress.normalizeHost(session.hostReal)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let adb = ADBClient.shared()
+                guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
+                    DispatchQueue.main.async {
+                        isCheckingEcosystem = false
+                        ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
+                    }
+                    return
+                }
+                let listenPort = Int(adb.listenPort)
+                if resolved == nil {
+                    var rc: Int32 = -1
+                    _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
+                }
+                let report = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
                 DispatchQueue.main.async {
                     isCheckingEcosystem = false
-                    ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
+                    ecosystemReport = report
                 }
-                return
-            }
-            let listenPort = Int(adb.listenPort)
-            var rc: Int32 = -1
-            _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
-            let report = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
-            DispatchQueue.main.async {
-                isCheckingEcosystem = false
-                ecosystemReport = report
             }
         }
     }
@@ -432,43 +437,49 @@ public struct MultiWindowAndLauncherSettingsView: View {
     private func installOrStartCompanion(for session: ScrcpySessionModel) {
         isCheckingEcosystem = true
         ecosystemActionNote = nil
-        let serial = "\(session.hostReal):\(session.port)"
-        let host = session.hostReal
         let shouldForceReinstall = ecosystemReport?.companion.needsUpgrade == true
-        DispatchQueue.global(qos: .userInitiated).async {
-            let adb = ADBClient.shared()
-            guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
+        Task {
+            let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
+            let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
+            let host = resolved?.endpoint.host ?? DeviceEndpointAddress.normalizeHost(session.hostReal)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let adb = ADBClient.shared()
+                guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
+                    DispatchQueue.main.async {
+                        isCheckingEcosystem = false
+                        ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
+                    }
+                    return
+                }
+                let listenPort = Int(adb.listenPort)
+                AndroidCompanionBridge.shared.resetFailureBackoff(for: serial)
+                _ = AndroidCompanionBridge.shared.ensureCompanionReady(serial: serial, listenPort: listenPort, forceReinstall: shouldForceReinstall)
+                let note = AndroidCompanionBridge.shared.lastStatusNote
+                let report = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
                 DispatchQueue.main.async {
                     isCheckingEcosystem = false
-                    ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
+                    ecosystemReport = report
+                    ecosystemActionNote = note.isEmpty ? nil : note
                 }
-                return
-            }
-            let listenPort = Int(adb.listenPort)
-            AndroidCompanionBridge.shared.resetFailureBackoff(for: serial)
-            _ = AndroidCompanionBridge.shared.ensureCompanionReady(serial: serial, listenPort: listenPort, forceReinstall: shouldForceReinstall)
-            let note = AndroidCompanionBridge.shared.lastStatusNote
-            let report = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
-            DispatchQueue.main.async {
-                isCheckingEcosystem = false
-                ecosystemReport = report
-                ecosystemActionNote = note.isEmpty ? nil : note
             }
         }
     }
 
     private func grantNotificationAccess(for session: ScrcpySessionModel) {
         isCheckingEcosystem = true
-        let serial = "\(session.hostReal):\(session.port)"
-        let host = session.hostReal
-        DispatchQueue.global(qos: .userInitiated).async {
-            let listenPort = Int(ADBClient.shared().listenPort)
-            let ok = AndroidCompanionBridge.shared.grantNotificationListenerPermission(serial: serial, listenPort: listenPort)
-            let report = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
-            DispatchQueue.main.async {
-                isCheckingEcosystem = false
-                ecosystemReport = report
-                ecosystemActionNote = ok ? nil : NSLocalizedString("Auto-grant failed. Please allow notification access in Android Settings.", comment: "Auto grant failed")
+        Task {
+            let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
+            let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
+            let host = resolved?.endpoint.host ?? DeviceEndpointAddress.normalizeHost(session.hostReal)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let listenPort = Int(ADBClient.shared().listenPort)
+                let ok = AndroidCompanionBridge.shared.grantNotificationListenerPermission(serial: serial, listenPort: listenPort)
+                let report = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
+                DispatchQueue.main.async {
+                    isCheckingEcosystem = false
+                    ecosystemReport = report
+                    ecosystemActionNote = ok ? nil : NSLocalizedString("Auto-grant failed. Please allow notification access in Android Settings.", comment: "Auto grant failed")
+                }
             }
         }
     }

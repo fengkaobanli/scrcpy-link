@@ -107,6 +107,34 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     
     /// 当前连接的开始时间
     @Published var connectionStartTime: Date?
+
+    /// 本次连接实际命中的结构化端点（用于成功回写 lastConnectedEndpoint 而不覆写原主地址）
+    @Published var activeResolvedEndpoint: DeviceEndpoint?
+
+    /// 实时正在探测 / 尝试 / 命中的目标地址（用于 ConnectionStatusView 实时反馈）
+    @Published var activeAttemptAddress: String?
+
+    /// 当自动连接全部候选失败时，暂存待用户手动点选重试的全部已保存/发现端点
+    @Published var manualFallbackCandidates: [EndpointProbeDiagnostic] = []
+
+    /// 全自动失败后的手动选 IP 引导说明
+    @Published var manualFallbackSummary: String?
+
+    /// 记住当前尝试会话与手动备选列表，便于单点重试失败后“换其他 IP 再试”
+    private var lastManualFallbackSession: ScrcpySessionModel?
+    private var lastManualFallbackSceneID: String?
+    private var cachedManualFallbackCandidates: [EndpointProbeDiagnostic] = []
+    private var cachedManualFallbackSummary: String?
+
+    var isAwaitingManualEndpointSelection: Bool {
+        !manualFallbackCandidates.isEmpty
+    }
+
+    var canReturnToManualEndpointSelection: Bool {
+        connectionStatus == ScrcpyStatusConnectingFailed &&
+        !cachedManualFallbackCandidates.isEmpty &&
+        lastManualFallbackSession != nil
+    }
     
     // MARK: - Private Properties
     
@@ -206,13 +234,18 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
 
     private func triggerDeviceIdentityProbeIfNeeded(delay: TimeInterval = 0) {
         guard let session = currentSession else { return }
-        SessionManager.shared.recordConnectionTimestamp(for: session.id)
+        if let resolvedEndpoint = activeResolvedEndpoint {
+            // Strictly record successful endpoint & timestamp WITHOUT overwriting original primary host/port
+            SessionManager.shared.recordSuccessfulEndpoint(for: session.id, endpoint: resolvedEndpoint)
+        } else {
+            SessionManager.shared.recordConnectionTimestamp(for: session.id)
+        }
 
         guard session.deviceType == .adb else { return }
         let targetHost = actualHost ?? session.hostReal
         let targetPort = actualPort ?? session.port
         guard !targetHost.isEmpty, !targetPort.isEmpty else { return }
-        let serial = "\(targetHost):\(targetPort)"
+        let serial = DeviceEndpointAddress.formatSerial(host: targetHost, port: targetPort)
         let sessionId = session.id
 
         if delay > 0 {
@@ -509,12 +542,14 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     ///   - session: 要连接的会话模型
     ///   - sceneID: 发起连接的 UIWindowScene 持久标识（iPadOS 多窗口）
     ///   - virtualDesktopOverride: 若为 true，本次临时以虚拟桌面（DeX / 独立副屏）模式启动，不改动保存的会话配置
+    ///   - forcedEndpoint: 若非 nil，则跳过自动寻址，仅单点直连该指定端点（用于卡片展开点选 IP 或全失败手动选 IP 重试）
     ///   - statusCallback: 连接状态回调
     ///   - errorCallback: 错误回调
     func connectToSession(
         _ session: ScrcpySessionModel,
         sceneID: String? = nil,
         virtualDesktopOverride: Bool = false,
+        forcedEndpoint: DeviceEndpoint? = nil,
         statusCallback: @escaping ConnectionStatusCallback,
         errorCallback: @escaping ConnectionErrorCallback
     ) {
@@ -529,6 +564,12 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             cloned.hasCustomSessionName = session.hasCustomSessionName
             cloned.discoverySource = session.discoverySource
             cloned.discoveryServiceName = session.discoveryServiceName
+            cloned.groupName = session.groupName
+            cloned.deviceCanonicalKey = session.deviceCanonicalKey
+            cloned.knownEndpoints = session.knownEndpoints
+            cloned.endpoints = session.endpoints
+            cloned.lastConnectedEndpoint = session.lastConnectedEndpoint
+            cloned.autoFallbackToTailscale = session.autoFallbackToTailscale
             cloned.vncOptions = session.vncOptions
             cloned.adbOptions = session.adbOptions
             cloned.adbOptions.startNewDisplay = true
@@ -540,7 +581,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             effectiveSession = session
         }
 
-        print("🚀 [SessionConnectionManager] Starting connection to session: \(effectiveSession.displayTitle) (virtualDesktop=\(effectiveSession.adbOptions.startNewDisplay))")
+        print("🚀 [SessionConnectionManager] Starting connection to session: \(effectiveSession.displayTitle) (virtualDesktop=\(effectiveSession.adbOptions.startNewDisplay), forcedEndpoint=\(forcedEndpoint?.formattedSerial ?? "auto"))")
 
         if let sceneID = sceneID {
             activeSceneID = sceneID
@@ -551,6 +592,18 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 )
             }
         }
+
+        // 清理前一次手动选 IP 面板状态（若是单点手动重试，保留缓存以便再次失败时退回选其他 IP）
+        manualFallbackCandidates = []
+        manualFallbackSummary = nil
+        if forcedEndpoint == nil {
+            cachedManualFallbackCandidates = []
+            cachedManualFallbackSummary = nil
+            lastManualFallbackSession = nil
+            lastManualFallbackSceneID = nil
+        }
+        activeResolvedEndpoint = nil
+        activeAttemptAddress = forcedEndpoint?.formattedSerial ?? effectiveSession.preferredDisplayAddress
 
         // 保存将要连接的会话信息
         connectingSession = effectiveSession
@@ -566,12 +619,57 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             
             // 等待断开完成后再开始新连接
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                self.performConnection(to: effectiveSession, sceneID: sceneID, statusCallback: statusCallback, errorCallback: errorCallback)
+                self.performConnection(
+                    to: effectiveSession,
+                    sceneID: sceneID,
+                    forcedEndpoint: forcedEndpoint,
+                    statusCallback: statusCallback,
+                    errorCallback: errorCallback
+                )
             }
         } else {
             // 直接开始连接
-            performConnection(to: effectiveSession, sceneID: sceneID, statusCallback: statusCallback, errorCallback: errorCallback)
+            performConnection(
+                to: effectiveSession,
+                sceneID: sceneID,
+                forcedEndpoint: forcedEndpoint,
+                statusCallback: statusCallback,
+                errorCallback: errorCallback
+            )
         }
+    }
+
+    /// 在全自动寻址失败后的「手动选择已保存 IP」面板中，用户点选某条端点发起单点直连重试。
+    func retryManualEndpoint(_ endpoint: DeviceEndpoint) {
+        guard let session = lastManualFallbackSession ?? currentSession ?? connectingSession else { return }
+        let sceneID = lastManualFallbackSceneID ?? activeSceneID
+        let statusCB = currentConnectionCallback ?? { _, _, _ in }
+        let errorCB = currentErrorCallback ?? { _, _ in }
+        manualFallbackCandidates = []
+        manualFallbackSummary = nil
+        activeAttemptAddress = endpoint.formattedSerial
+        connectingSession = session
+        connectionStatus = ScrcpyStatusConnecting
+        performConnection(
+            to: session,
+            sceneID: sceneID,
+            forcedEndpoint: endpoint,
+            statusCallback: statusCB,
+            errorCallback: errorCB
+        )
+    }
+
+    /// 单点重试仍失败后，允许用户退回到「手动选择其他已保存 IP」面板。
+    func reopenManualEndpointSelection() {
+        guard !cachedManualFallbackCandidates.isEmpty,
+              let session = lastManualFallbackSession else { return }
+        currentSession = session
+        connectingSession = session
+        isConnecting = false
+        connectionStatus = ScrcpyStatusConnecting
+        manualFallbackCandidates = cachedManualFallbackCandidates
+        manualFallbackSummary = cachedManualFallbackSummary
+        activeAttemptAddress = nil
     }
     
     /// 连接到指定会话并执行动作
@@ -670,24 +768,22 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         }
     }
     
-    /// 执行实际的连接逻辑
-    /// - Parameters:
-    ///   - session: 要连接的会话模型
-    ///   - statusCallback: 连接状态回调
-    ///   - errorCallback: 错误回调
+    /// 执行实际的连接逻辑（接入统一 DeviceEndpointResolver，支持多 IP 分级并发探活、可选 Tailscale 回退与全失败手动选 IP 重试）
     private func performConnection(
         to session: ScrcpySessionModel,
         sceneID: String? = nil,
+        forcedEndpoint: DeviceEndpoint? = nil,
         statusCallback: @escaping ConnectionStatusCallback,
         errorCallback: @escaping ConnectionErrorCallback
     ) {
-        print("🔗 [SessionConnectionManager] Performing connection to session: \(session.sessionName)")
+        print("🔗 [SessionConnectionManager] Performing connection to session: \(session.displayTitle)")
 
         isConnecting = true
+        connectionStatus = ScrcpyStatusConnecting
         statusCallback(ScrcpyStatusConnecting, NSLocalizedString("Preparing connection...", comment: "Connection status message"), true)
 
         // Hook up SessionNetworking status callback for Tailscale/OAuth status updates
-        SessionNetworking.shared.statusUpdateCallback = { [weak self] message in
+        SessionNetworking.shared.statusUpdateCallback = { message in
             DispatchQueue.main.async {
                 let localizedMessage = ScrcpyErrorLocalizer.localizedMessage(for: message)
                 print("📡 [SessionConnectionManager] Network status: \(localizedMessage)")
@@ -696,38 +792,28 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         }
 
         Task {
-            do {
-                var connectionInfo = await SessionNetworking.shared.getConnectionInfo(for: session)
-                
-                // 如果是 Tailscale 连接且首次获取信息失败，则重试一次
-                // 仅当 Tailscale 本身拨号失败（无法获取 IP）时重试
-                if connectionInfo == nil && session.useTailscale {
-                    print("⚠️ [SessionConnectionManager] Failed to get Tailscale connection info, retrying once...")
-                    
-                    // 停止当前转发并等待
-                    _ = SessionNetworking.shared.stopForwarding(for: session.id)
-                    try await Task.sleep(nanoseconds: 1_000_000_000) // 1秒
-                    
-                    // 再次尝试获取连接信息
-                    connectionInfo = await SessionNetworking.shared.getConnectionInfo(for: session)
-                }
-                
-                guard let finalConnectionInfo = connectionInfo else {
-                    await MainActor.run {
-                        // Clear the status callback on error
-                        SessionNetworking.shared.statusUpdateCallback = nil
-                        self.handleConnectionError(
-                            title: NSLocalizedString("Connection Setup Failed", comment: "Connection setup error title"),
-                            message: NSLocalizedString("Failed to setup connection. Please check your network configuration and try again.", comment: "Connection setup error message"),
-                            errorCallback: errorCallback
-                        )
+            let outcome = await DeviceEndpointResolver.shared.resolveForConnection(
+                session: session,
+                forcedEndpoint: forcedEndpoint,
+                progressCallback: { [weak self] message, targetAddress in
+                    DispatchQueue.main.async {
+                        if let targetAddress, !targetAddress.isEmpty {
+                            self?.activeAttemptAddress = targetAddress
+                        }
+                        statusCallback(ScrcpyStatusConnecting, message, true)
                     }
-                    return
                 }
-                
-                print("📍 [SessionConnectionManager] Connection info obtained: \(finalConnectionInfo.description)")
-                
+            )
+
+            switch outcome {
+            case .resolved(let resolvedEndpoint, let finalConnectionInfo, _, _):
+                print("📍 [SessionConnectionManager] Resolved endpoint \(resolvedEndpoint.formattedSerial) -> \(finalConnectionInfo.description)")
+
                 await MainActor.run {
+                    self.activeResolvedEndpoint = resolvedEndpoint
+                    self.activeAttemptAddress = resolvedEndpoint.formattedSerial
+                    self.manualFallbackCandidates = []
+                    self.manualFallbackSummary = nil
                     self.setCurrentSession(session, connectionInfo: finalConnectionInfo)
                     let resolvedSceneID = sceneID ?? self.activeSceneID
                     MultiWindowSceneCoordinator.shared.preparePreferredScene(for: resolvedSceneID)
@@ -791,9 +877,6 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     }
                     
                     if finalConnectionInfo.isUsingTailscale {
-                        // Carry the real remote target through so a failed local
-                        // forward can produce a Tailscale-aware error instead of
-                        // the misleading "accept the adb authorization" tip.
                         sessionDict["isUsingTailscale"] = true
                         sessionDict["tailscaleRemoteHost"] = finalConnectionInfo.originalHost
                         sessionDict["tailscaleRemotePort"] = finalConnectionInfo.originalPort
@@ -803,19 +886,49 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                         print("🔌 [SessionConnectionManager] Using direct connection: \(finalConnectionInfo.host):\(finalConnectionInfo.port)")
                     }
 
-                    // Clear the status callback as we're done with network setup
                     SessionNetworking.shared.statusUpdateCallback = nil
-
                     self.startScrcpyConnection(sessionDict: sessionDict, connectionInfo: finalConnectionInfo)
                 }
-                
-            } catch {
+
+            case .unauthorized(let endpoint, let message):
                 await MainActor.run {
-                    // Clear the status callback on error
                     SessionNetworking.shared.statusUpdateCallback = nil
+                    self.activeAttemptAddress = endpoint.formattedSerial
+                    self.currentSession = session
                     self.handleConnectionError(
-                        title: NSLocalizedString("Connection Error", comment: "Connection error title"),
-                        message: String(format: NSLocalizedString("Failed to establish connection: %@", comment: "Connection error with details"), error.localizedDescription),
+                        title: NSLocalizedString("Authorization Required", comment: "ADB unauthorized error title"),
+                        message: message,
+                        errorCallback: errorCallback
+                    )
+                }
+
+            case .requiresManualSelection(let candidates, let summary):
+                await MainActor.run {
+                    SessionNetworking.shared.statusUpdateCallback = nil
+                    self.currentSession = session
+                    self.connectingSession = session
+                    self.isConnecting = false
+                    self.connectionStatus = ScrcpyStatusConnecting
+                    self.activeAttemptAddress = nil
+                    self.manualFallbackCandidates = candidates
+                    self.manualFallbackSummary = summary
+                    self.lastManualFallbackSession = session
+                    self.lastManualFallbackSceneID = sceneID ?? self.activeSceneID
+                    self.cachedManualFallbackCandidates = candidates
+                    self.cachedManualFallbackSummary = summary
+                    statusCallback(ScrcpyStatusConnecting, summary, false)
+                }
+
+            case .failed(let endpoint, let message):
+                await MainActor.run {
+                    SessionNetworking.shared.statusUpdateCallback = nil
+                    if let endpoint {
+                        self.activeAttemptAddress = endpoint.formattedSerial
+                    }
+                    self.currentSession = session
+                    self.handleConnectionError(
+                        title: NSLocalizedString("Connection Failed", comment: "Connection failed title"),
+                        message: message,
                         errorCallback: errorCallback
                     )
                 }
@@ -969,6 +1082,14 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         actualPort = nil
         isUsingTailscale = false
         tailscaleLocalPort = nil
+        activeResolvedEndpoint = nil
+        activeAttemptAddress = nil
+        manualFallbackCandidates = []
+        manualFallbackSummary = nil
+        cachedManualFallbackCandidates = []
+        cachedManualFallbackSummary = nil
+        lastManualFallbackSession = nil
+        lastManualFallbackSceneID = nil
         connectionStatus = ScrcpyStatusDisconnected
         isConnecting = false
         connectionStartTime = nil
@@ -1092,7 +1213,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     
     /// 断开当前连接
     func disconnectCurrent() {
-        guard connectionStatus != ScrcpyStatusDisconnected else {
+        // 如果没有活跃流但正在等待手动选择 IP 重试，取消时也彻底清理状态
+        if connectionStatus == ScrcpyStatusDisconnected && !isAwaitingManualEndpointSelection {
             print("🚫 [SessionConnectionManager] Already disconnected, no action needed")
             return
         }

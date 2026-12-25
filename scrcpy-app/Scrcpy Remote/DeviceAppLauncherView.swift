@@ -1196,11 +1196,22 @@ public struct DeviceAppLauncherView: View {
         let capturedShowSystemApps = showSystemApps
 
         Task {
-            var effectiveSerial = "\(capturedHost):\(capturedPort)"
-            if capturedTailscale,
-               let saved = SessionManager.shared.getSession(id: capturedSessionID),
-               let netInfo = await SessionNetworking.shared.getConnectionInfo(for: saved) {
-                effectiveSerial = "\(netInfo.host):\(netInfo.port)"
+            var effectiveSerial = DeviceEndpointAddress.formatSerial(host: capturedHost, port: capturedPort)
+            let lookupSession: ScrcpySessionModel = {
+                if let saved = SessionManager.shared.getSession(id: capturedSessionID) {
+                    return saved
+                }
+                let fallback = ScrcpySessionModel(host: "adb://\(capturedHost)", port: capturedPort, sessionName: deviceDisplayName)
+                fallback.id = capturedSessionID
+                fallback.useTailscale = capturedTailscale
+                return fallback
+            }()
+
+            if let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: lookupSession) {
+                effectiveSerial = resolved.serial
+            } else if capturedTailscale,
+                      let netInfo = await SessionNetworking.shared.getConnectionInfo(for: lookupSession) {
+                effectiveSerial = DeviceEndpointAddress.formatSerial(host: netInfo.host, port: netInfo.port)
             }
             guard await MainActor.run(body: { activeLoadGen == self.loadGeneration }) else { return }
             await MainActor.run {

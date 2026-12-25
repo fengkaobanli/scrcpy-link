@@ -1035,7 +1035,9 @@ final class ADBPairingService: @unchecked Sendable {
                 for: enrichedEndpoint,
                 in: SessionManager.shared.loadSessions()
             ) {
-                existing.recordEndpoint(host: endpoint.host, port: String(endpoint.port))
+                for ep in enrichedEndpoint.structuredEndpoints {
+                    existing.upsertEndpoint(ep, promotePrimary: false)
+                }
                 if let key = enrichedEndpoint.canonicalDeviceKey {
                     existing.deviceCanonicalKey = key
                 }

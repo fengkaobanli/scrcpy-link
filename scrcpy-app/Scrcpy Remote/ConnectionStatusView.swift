@@ -278,6 +278,8 @@ struct ConnectionStatusView: View {
     let connectionStatus: ScrcpyStatus
     let statusMessage: String?
     let onCancel: () -> Void
+    var onRetryEndpoint: ((DeviceEndpoint) -> Void)? = nil
+    var onReopenManualSelection: (() -> Void)? = nil
     
     @ObservedObject private var connectionManager = SessionConnectionManager.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -309,26 +311,54 @@ struct ConnectionStatusView: View {
             
             // 主要内容
             VStack(spacing: 14) {
-                Spacer()
+                Spacer(minLength: 16)
 
                 // 顶部设备信息
                 deviceInfoSection
-                
-                Spacer()
-                
-                // 连接状态动画区域
-                connectionAnimationSection
-                
-                // 连接过程状态
-                connectionProgressSection
-                
-                Spacer()
-                Spacer()
+
+                if connectionManager.isAwaitingManualEndpointSelection {
+                    manualEndpointSelectionSection
+                } else {
+                    Spacer(minLength: 10)
+
+                    // 连接状态动画区域
+                    connectionAnimationSection
+
+                    // 连接过程状态
+                    connectionProgressSection
+
+                    Spacer(minLength: 12)
+                }
+
+                // 单点手动重试失败后，若存在备选列表，提供「换其他地址再试」按钮
+                if connectionManager.canReturnToManualEndpointSelection,
+                   let onReopenManualSelection {
+                    Button(action: onReopenManualSelection) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("Try Another Address")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(
+                            Capsule()
+                                .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 // 取消按钮
                 cancelButton
-                
-                Spacer()
+
+                Spacer(minLength: 16)
             }
             .frame(maxWidth: horizontalSizeClass == .regular ? IPadLayoutMetrics.maxCardContainerWidth : .infinity)
             .padding(.horizontal, horizontalSizeClass == .regular ? 40 : 28)
@@ -439,10 +469,25 @@ struct ConnectionStatusView: View {
         return session
     }
     
+    /// 当前显示的目标地址（优先反映实时正在探测/命中的 IP:端口）
+    private var liveDisplayedAddress: String {
+        if let active = connectionManager.activeAttemptAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !active.isEmpty {
+            return active
+        }
+        if let actualH = connectionManager.actualHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !actualH.isEmpty,
+           let actualP = connectionManager.actualPort?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !actualP.isEmpty,
+           !connectionManager.isUsingTailscale {
+            return DeviceEndpointAddress.formatSerial(host: actualH, port: actualP)
+        }
+        return displaySession.addressDisplay
+    }
+
     /// 判断是否应该继续运行动画
     private var shouldContinueAnimating: Bool {
-        // 只有在连接中或连接失败时才继续动画
-        // 连接失败时也继续动画，给用户时间看到错误信息
+        guard !connectionManager.isAwaitingManualEndpointSelection else { return false }
         return connectionStatus.isConnecting
     }
     
@@ -548,29 +593,145 @@ struct ConnectionStatusView: View {
                     .multilineTextAlignment(.center)
             }
 
-            HStack(spacing: 8) {
-                Text(displaySession.addressDisplay)
-                    .font(.caption.monospaced().weight(.medium))
-                    .foregroundColor(isDark ? .white.opacity(0.82) : .secondary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule()
-                            .fill(isDark ? Color.white.opacity(0.10) : Color(UIColor.secondarySystemGroupedBackground))
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(
-                                        isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
-                                        lineWidth: 0.75
-                                    )
-                            )
-                    )
+            if !connectionManager.isAwaitingManualEndpointSelection {
+                HStack(spacing: 8) {
+                    Text(liveDisplayedAddress)
+                        .font(.caption.monospaced().weight(.medium))
+                        .foregroundColor(isDark ? .white.opacity(0.82) : .secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(isDark ? Color.white.opacity(0.10) : Color(UIColor.secondarySystemGroupedBackground))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                                            lineWidth: 0.75
+                                        )
+                                )
+                        )
 
-                if displaySession.sessionModel.useTailscale {
-                    tailscaleIndicator
+                    if connectionManager.isUsingTailscale || connectionManager.activeResolvedEndpoint?.transport == .tailscale {
+                        tailscaleIndicator
+                    }
                 }
             }
         }
+    }
+
+    // MARK: - Manual Endpoint Fallback Picker (When All Auto Candidates Failed)
+
+    private var manualEndpointSelectionSection: some View {
+        let isDark = colorScheme == .dark
+        let candidates = connectionManager.manualFallbackCandidates
+
+        return VStack(spacing: 12) {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "network.badge.shield.half.filled")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.orange)
+                    Text("Select an Address to Retry")
+                        .font(.headline.weight(.semibold))
+                        .foregroundColor(primaryTextColor)
+                }
+
+                if let summary = connectionManager.manualFallbackSummary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundColor(secondaryTextColor)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 8)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: 8) {
+                    ForEach(candidates) { diag in
+                        Button {
+                            onRetryEndpoint?(diag.endpoint)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: diag.endpoint.transport.symbolName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(diag.endpoint.transport == .tailscale ? .indigo : .accentColor)
+                                    .frame(width: 24)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(diag.endpoint.formattedSerial)
+                                        .font(.caption.monospaced().weight(.semibold))
+                                        .foregroundColor(primaryTextColor)
+                                        .fixedSize(horizontal: false, vertical: true)
+
+                                    HStack(spacing: 5) {
+                                        endpointMiniBadge(
+                                            diag.endpoint.transport.localizedTitle,
+                                            tint: diag.endpoint.transport == .tailscale ? .indigo : .teal
+                                        )
+                                        if diag.isLastConnected {
+                                            endpointMiniBadge(
+                                                NSLocalizedString("Last Connected", comment: "Endpoint role badge: last connected"),
+                                                tint: .green
+                                            )
+                                        }
+                                        if diag.isPrimaryOriginal {
+                                            endpointMiniBadge(
+                                                NSLocalizedString("Primary", comment: "Endpoint role badge: original primary"),
+                                                tint: .secondary
+                                            )
+                                        }
+                                        if diag.endpoint.source != .manual && diag.endpoint.source != .tailscale {
+                                            endpointMiniBadge(diag.endpoint.source.localizedBadgeTitle, tint: .blue)
+                                        }
+                                    }
+
+                                    if let reason = diag.failureReason, !reason.isEmpty {
+                                        Text(reason)
+                                            .font(.caption2)
+                                            .foregroundColor(.orange)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+
+                                Spacer(minLength: 4)
+
+                                Image(systemName: "arrow.clockwise.circle.fill")
+                                    .font(.title3)
+                                    .foregroundColor(.accentColor)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(isDark ? Color.white.opacity(0.08) : Color(UIColor.secondarySystemGroupedBackground))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(
+                                                isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                                                lineWidth: 0.75
+                                            )
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 280)
+        }
+        .frame(maxWidth: 420)
+    }
+
+    private func endpointMiniBadge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
     }
 
     // MARK: - Device Type Icon
@@ -786,9 +947,8 @@ struct ConnectionStatusView: View {
         switch connectionStatus {
         case ScrcpyStatusConnecting:
             return String(
-                format: NSLocalizedString("Establishing network connection to %@:%@", comment: "Connection status message"),
-                displaySession.sessionModel.hostReal,
-                displaySession.sessionModel.port
+                format: NSLocalizedString("Connecting to %@", comment: "Connection status message"),
+                liveDisplayedAddress
             )
         case ScrcpyStatusADBConnected:
             return NSLocalizedString("ADB protocol connection established successfully", comment: "Connection status message")

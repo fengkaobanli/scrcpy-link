@@ -69,6 +69,21 @@ class SessionNetworking {
             remotePort: Int(originalPort) ?? 0
         )
     }
+
+    /// Sets up Tailscale port forwarding for an explicit remote endpoint (used by unified multi-endpoint resolver).
+    func getTailscaleConnectionInfo(
+        sessionId: UUID,
+        remoteHost: String,
+        remotePort: Int
+    ) async -> NetworkConnectionInfo? {
+        let cleanHost = DeviceEndpointAddress.normalizeHost(remoteHost)
+        guard !cleanHost.isEmpty, remotePort >= 1, remotePort <= 65535 else { return nil }
+        return await setupTailscaleConnection(
+            sessionId: sessionId,
+            remoteHost: cleanHost,
+            remotePort: remotePort
+        )
+    }
     
     /// Stop port forwarding for a specific session
     /// - Parameter sessionId: The session ID

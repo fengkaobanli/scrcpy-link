@@ -409,8 +409,15 @@ enum SessionDeviceType: String, Codable, CaseIterable {
     /// Stable device-level identifier (e.g. `serial:<hw>`, `guid:<id>`, `aid:<android_id>`)
     /// so the same physical phone shares one card and configuration across IP / port changes.
     var deviceCanonicalKey: String? = nil
-    /// Recent endpoints (`host:port`) observed for this physical device (newest first, capped at 8).
+    /// Legacy untyped endpoints mirror (`host:port` or `[ipv6]:port`), kept in sync for backward compatibility.
     var knownEndpoints: [String]? = nil
+    /// Structured endpoints (LAN + Tailscale + mDNS/manual) unified under this physical device.
+    var endpoints: [DeviceEndpoint] = []
+    /// Standard formatted serial of the most recently succeeded endpoint (e.g. `192.168.1.50:38123` or `[fd7a::1]:5555`).
+    /// Home cards display this first while keeping original `host`/`port` intact.
+    var lastConnectedEndpoint: String? = nil
+    /// When true and this device has at least one Tailscale endpoint, auto-connect falls back to Tailscale if all LAN endpoints fail.
+    var autoFallbackToTailscale: Bool = true
 
     var normalizedGroupName: String? {
         let trimmed = (groupName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -431,44 +438,205 @@ enum SessionDeviceType: String, Codable, CaseIterable {
         return nil
     }
 
+    /// Original primary endpoint derived from `host`/`port` + `useTailscale`, enriched with any stored metadata.
+    var primaryEndpoint: DeviceEndpoint? {
+        let cleanHost = DeviceEndpointAddress.normalizeHost(host)
+        guard !cleanHost.isEmpty,
+              let portNum = DeviceEndpointAddress.parseValidPort(port) else {
+            return nil
+        }
+        let defaultTransport: EndpointTransport = useTailscale ? .tailscale : .lan
+        let defaultSource = EndpointSource.from(discoverySource: discoverySource, transport: defaultTransport)
+        let base = DeviceEndpoint(
+            host: cleanHost,
+            port: portNum,
+            transport: defaultTransport,
+            source: defaultSource
+        )
+        if let matched = endpoints.first(where: { $0.id == base.id || $0.endpointKey == base.endpointKey }) {
+            return base.merged(with: matched)
+        }
+        return base
+    }
+
+    /// All saved structured endpoints for this device (original primary + merged LAN/Tailscale endpoints),
+    /// deduplicated with NO artificial 8-item cap.
+    var allSavedEndpoints: [DeviceEndpoint] {
+        var result: [DeviceEndpoint] = []
+        var indexByID: [String: Int] = [:]
+
+        func appendOrMerge(_ ep: DeviceEndpoint) {
+            guard ep.isValid else { return }
+            if let idx = indexByID[ep.id] {
+                result[idx] = result[idx].merged(with: ep)
+            } else {
+                indexByID[ep.id] = result.count
+                result.append(ep)
+            }
+        }
+
+        if let primary = primaryEndpoint {
+            appendOrMerge(primary)
+        }
+        for ep in endpoints {
+            appendOrMerge(ep)
+        }
+        for raw in (knownEndpoints ?? []) {
+            if let parsed = DeviceEndpointAddress.parseEndpointString(raw) {
+                let inferredTransport: EndpointTransport = (useTailscale || DeviceEndpointAddress.looksLikeTailscaleHost(parsed.host)) ? .tailscale : .lan
+                let inferredSource: EndpointSource = inferredTransport == .tailscale ? .tailscale : .manual
+                let ep = DeviceEndpoint(
+                    host: parsed.host,
+                    port: parsed.port,
+                    transport: inferredTransport,
+                    source: inferredSource
+                )
+                // Only add legacy untyped string if no matching host:port already exists in structured endpoints
+                if !result.contains(where: { $0.endpointKey == ep.endpointKey }) {
+                    appendOrMerge(ep)
+                }
+            }
+        }
+        return result
+    }
+
+    var hasTailscaleEndpoint: Bool {
+        useTailscale || allSavedEndpoints.contains { $0.transport == .tailscale }
+    }
+
+    var lastConnectedEndpointModel: DeviceEndpoint? {
+        let saved = allSavedEndpoints
+        if let lastKey = lastConnectedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !lastKey.isEmpty,
+           let matched = saved.first(where: { $0.endpointKey == lastKey }) {
+            return matched
+        }
+        return saved
+            .filter { $0.lastSuccessAt != nil }
+            .max { ($0.lastSuccessAt ?? .distantPast) < ($1.lastSuccessAt ?? .distantPast) }
+    }
+
+    /// Endpoint prioritized for card preview: last successfully connected endpoint first,
+    /// falling back to the original primary endpoint when never connected yet.
+    var preferredDisplayEndpoint: DeviceEndpoint? {
+        lastConnectedEndpointModel ?? primaryEndpoint ?? allSavedEndpoints.first
+    }
+
+    var preferredDisplayAddress: String {
+        if let preferred = preferredDisplayEndpoint {
+            return preferred.formattedSerial
+        }
+        return DeviceEndpointAddress.formatSerial(host: hostReal, port: port)
+    }
+
     var normalizedKnownEndpoints: [String] {
         var result: [String] = []
         var seen = Set<String>()
-        let current = "\(hostReal):\(port)".trimmingCharacters(in: .whitespacesAndNewlines)
-        if !hostReal.isEmpty && !port.isEmpty && current != ":" {
-            result.append(current)
-            seen.insert(current.lowercased())
-        }
-        for ep in (knownEndpoints ?? []) {
-            let trimmed = ep.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed != ":" else { continue }
-            let lower = trimmed.lowercased()
+        for ep in allSavedEndpoints {
+            let formatted = ep.formattedSerial
+            let lower = formatted.lowercased()
             if !seen.contains(lower) {
                 seen.insert(lower)
-                result.append(trimmed)
+                result.append(formatted)
             }
         }
-        return Array(result.prefix(8))
+        return result
+    }
+
+    /// Migrates legacy `host`/`port`/`useTailscale`/`knownEndpoints` losslessly into structured `endpoints`.
+    func migrateLegacyEndpointsIfNeeded() {
+        let migrated = allSavedEndpoints
+        self.endpoints = migrated
+        self.knownEndpoints = migrated.map(\.formattedSerial)
+        if lastConnectedEndpoint == nil, lastConnectedAt != nil, let primary = primaryEndpoint {
+            self.lastConnectedEndpoint = primary.formattedSerial
+        }
+    }
+
+    /// Inserts or merges a structured endpoint.
+    /// Does NOT overwrite the original primary `host`/`port` unless `promotePrimary` is explicitly `true`.
+    func upsertEndpoint(_ endpoint: DeviceEndpoint, promotePrimary: Bool = false) {
+        guard endpoint.isValid else { return }
+
+        var list = allSavedEndpoints
+        if let idx = list.firstIndex(where: { $0.id == endpoint.id }) {
+            list[idx] = list[idx].merged(with: endpoint)
+        } else if let idx = list.firstIndex(where: { $0.endpointKey == endpoint.endpointKey && $0.transport == endpoint.transport }) {
+            list[idx] = list[idx].merged(with: endpoint)
+        } else {
+            list.append(endpoint)
+        }
+
+        if promotePrimary {
+            let prefix = deviceType == .vnc ? "vnc://" : "adb://"
+            self.host = "\(prefix)\(endpoint.host)"
+            self.port = String(endpoint.port)
+            self.useTailscale = (endpoint.transport == .tailscale)
+            // Keep promoted primary at index 0
+            if let idx = list.firstIndex(where: { $0.id == endpoint.id }) {
+                let item = list.remove(at: idx)
+                list.insert(item, at: 0)
+            }
+        }
+
+        self.endpoints = list
+        self.knownEndpoints = list.map(\.formattedSerial)
+    }
+
+    /// Records a successful connection on `endpoint` WITHOUT overwriting original primary `host`/`port`.
+    func recordSuccessfulEndpoint(_ endpoint: DeviceEndpoint, at date: Date = Date()) {
+        guard endpoint.isValid else { return }
+        var stamped = endpoint
+        stamped.lastSuccessAt = date
+        stamped.lastSeenAt = date
+        upsertEndpoint(stamped, promotePrimary: false)
+        self.lastConnectedEndpoint = stamped.formattedSerial
+        self.lastConnectedAt = date
+    }
+
+    /// Removes an endpoint from the saved list. If it matches the primary address and another
+    /// endpoint remains, shifts primary to the first remaining endpoint so the session stays valid.
+    func removeEndpoint(_ endpoint: DeviceEndpoint) {
+        var list = allSavedEndpoints
+        list.removeAll { $0.id == endpoint.id || ($0.endpointKey == endpoint.endpointKey && $0.transport == endpoint.transport) }
+
+        if let primary = primaryEndpoint, primary.id == endpoint.id, let replacement = list.first {
+            let prefix = deviceType == .vnc ? "vnc://" : "adb://"
+            self.host = "\(prefix)\(replacement.host)"
+            self.port = String(replacement.port)
+            self.useTailscale = (replacement.transport == .tailscale)
+        }
+        if lastConnectedEndpoint?.lowercased() == endpoint.endpointKey {
+            self.lastConnectedEndpoint = list
+                .filter { $0.lastSuccessAt != nil }
+                .max { ($0.lastSuccessAt ?? .distantPast) < ($1.lastSuccessAt ?? .distantPast) }?
+                .formattedSerial
+        }
+        self.endpoints = list
+        self.knownEndpoints = list.map(\.formattedSerial)
     }
 
     /// Updates active endpoint while recording the previous/new endpoints for multi-IP continuity.
-    func recordEndpoint(host newHost: String, port newPort: String) {
-        let cleanHost = newHost
-            .replacingOccurrences(of: "adb://", with: "")
-            .replacingOccurrences(of: "vnc://", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanPort = newPort.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty, !cleanPort.isEmpty else { return }
-
-        var history = normalizedKnownEndpoints
-        let prefix = deviceType == .vnc ? "vnc://" : "adb://"
-        self.host = "\(prefix)\(cleanHost)"
-        self.port = cleanPort
-
-        let active = "\(cleanHost):\(cleanPort)"
-        history.removeAll { $0.lowercased() == active.lowercased() }
-        history.insert(active, at: 0)
-        self.knownEndpoints = Array(history.prefix(8))
+    func recordEndpoint(
+        host newHost: String,
+        port newPort: String,
+        transport: EndpointTransport? = nil,
+        source: EndpointSource? = nil,
+        promotePrimary: Bool = true
+    ) {
+        let cleanHost = DeviceEndpointAddress.normalizeHost(newHost)
+        guard !cleanHost.isEmpty,
+              let portNum = DeviceEndpointAddress.parseValidPort(newPort) else { return }
+        let resolvedTransport = transport ?? (useTailscale ? .tailscale : .lan)
+        let resolvedSource = source ?? EndpointSource.from(discoverySource: discoverySource, transport: resolvedTransport)
+        let ep = DeviceEndpoint(
+            host: cleanHost,
+            port: portNum,
+            transport: resolvedTransport,
+            source: resolvedSource,
+            lastSeenAt: Date()
+        )
+        upsertEndpoint(ep, promotePrimary: promotePrimary)
     }
 
     func isSamePhysicalDevice(as otherCanonicalKey: String?) -> Bool {
@@ -639,6 +807,9 @@ enum SessionDeviceType: String, Codable, CaseIterable {
         self.groupName = try container.decodeIfPresent(String.self, forKey: .groupName)
         self.deviceCanonicalKey = try container.decodeIfPresent(String.self, forKey: .deviceCanonicalKey)
         self.knownEndpoints = try container.decodeIfPresent([String].self, forKey: .knownEndpoints)
+        self.endpoints = try container.decodeIfPresent([DeviceEndpoint].self, forKey: .endpoints) ?? []
+        self.lastConnectedEndpoint = try container.decodeIfPresent(String.self, forKey: .lastConnectedEndpoint)
+        self.autoFallbackToTailscale = try container.decodeIfPresent(Bool.self, forKey: .autoFallbackToTailscale) ?? true
         
         // Decode nested objects with error handling
         do {
@@ -654,6 +825,7 @@ enum SessionDeviceType: String, Codable, CaseIterable {
         }
         
         super.init()
+        self.migrateLegacyEndpointsIfNeeded()
     }
     
     func toDict() -> [String: Any] {
@@ -1112,9 +1284,10 @@ enum SessionListOperations {
 }
 
 enum SessionDeviceIdentityOperations {
-    /// Merges duplicate saved ADB sessions that share the same non-nil canonical physical device key,
-    /// preserving the strongest user-customized configuration (alias, group, options, deviceId)
-    /// while keeping the most recent active endpoint and full endpoint history.
+    /// Merges duplicate saved ADB sessions (including LAN + Tailscale sessions!) that share the
+    /// same non-nil canonical physical device key, preserving the strongest user-customized
+    /// configuration (alias, group, options, deviceId) while unifying all structured endpoints
+    /// with their respective transport (`lan` / `tailscale`) and source metadata.
     /// Sessions without a canonical key are NEVER merged so distinct phones cannot collide.
     static func consolidate(_ sessions: [ScrcpySessionModel]) -> (sessions: [ScrcpySessionModel], didMerge: Bool) {
         var result: [ScrcpySessionModel] = []
@@ -1123,7 +1296,6 @@ enum SessionDeviceIdentityOperations {
 
         for session in sessions {
             guard session.deviceType == .adb,
-                  !session.useTailscale,
                   let key = session.effectiveCanonicalDeviceKey else {
                 result.append(session)
                 continue
@@ -1148,12 +1320,13 @@ enum SessionDeviceIdentityOperations {
         _ second: ScrcpySessionModel,
         canonicalKey: String
     ) -> ScrcpySessionModel {
-        // Choose the configuration winner: custom-named > grouped > manual > most recently connected > first.
+        // Choose the configuration winner: custom-named > grouped > manual > LAN > most recently connected > first.
         func configScore(_ s: ScrcpySessionModel) -> Int {
             var score = 0
             if s.isCustomNamed { score += 100 }
             if s.normalizedGroupName != nil { score += 40 }
             if !s.isAutoDiscovered { score += 20 }
+            if !s.useTailscale { score += 15 }
             if s.lastConnectedAt != nil { score += 10 }
             return score
         }
@@ -1168,7 +1341,6 @@ enum SessionDeviceIdentityOperations {
             secondary = second
         }
 
-        // Preserve newest connection timestamp and endpoint freshness
         let newestDate: Date? = {
             switch (primary.lastConnectedAt, secondary.lastConnectedAt) {
             case let (a?, b?): return max(a, b)
@@ -1193,7 +1365,11 @@ enum SessionDeviceIdentityOperations {
             }
         }()
 
-        let combinedEndpoints = mergeEndpoints(primary: primary, secondary: secondary, preferSecondaryFirst: secondaryHasNewerConnection)
+        let combinedStructured = mergeStructuredEndpoints(
+            primary: primary,
+            secondary: secondary,
+            preferSecondaryFirst: secondaryHasNewerConnection
+        )
 
         primary.deviceCanonicalKey = canonicalKey
         primary.deviceIdentity = mergedIdentity
@@ -1204,29 +1380,60 @@ enum SessionDeviceIdentityOperations {
         if (primary.discoveryServiceName ?? "").isEmpty, let svc = secondary.discoveryServiceName, !svc.isEmpty {
             primary.discoveryServiceName = svc
         }
-        if secondaryHasNewerConnection && !secondary.hostReal.isEmpty && !secondary.port.isEmpty {
-            primary.host = "adb://\(secondary.hostReal)"
-            primary.port = secondary.port
+
+        // Preserve auto-fallback enabled if either session carried Tailscale or enabled it
+        let includesTailscale = primary.hasTailscaleEndpoint || secondary.hasTailscaleEndpoint
+        if includesTailscale {
+            primary.autoFallbackToTailscale = primary.autoFallbackToTailscale || secondary.autoFallbackToTailscale
         }
-        primary.knownEndpoints = Array(combinedEndpoints.prefix(8))
+
+        // Track last connected endpoint across the pair
+        if secondaryHasNewerConnection {
+            primary.lastConnectedEndpoint = secondary.lastConnectedEndpoint ?? secondary.primaryEndpoint?.formattedSerial
+        } else if primary.lastConnectedEndpoint == nil {
+            primary.lastConnectedEndpoint = primary.primaryEndpoint?.formattedSerial ?? secondary.lastConnectedEndpoint
+        }
+
+        // When merging two LAN cards and the secondary was connected more recently,
+        // update primary's active host/port (preserves existing consolidation semantics).
+        // When merging a LAN card with a Tailscale card, keep the LAN card's host/port as primary
+        // so LAN stays primary and Tailscale sits cleanly in `endpoints` for fallback.
+        if secondaryHasNewerConnection,
+           !secondary.useTailscale,
+           !secondary.hostReal.isEmpty,
+           !secondary.port.isEmpty {
+            primary.host = "adb://\(DeviceEndpointAddress.normalizeHost(secondary.hostReal))"
+            primary.port = secondary.port
+            primary.useTailscale = false
+        } else if primary.useTailscale, !secondary.useTailscale, !secondary.hostReal.isEmpty, !secondary.port.isEmpty {
+            // Prefer LAN as primary when merging Tailscale-only card with a LAN card
+            primary.host = "adb://\(DeviceEndpointAddress.normalizeHost(secondary.hostReal))"
+            primary.port = secondary.port
+            primary.useTailscale = false
+        }
+
+        primary.endpoints = combinedStructured
+        primary.knownEndpoints = combinedStructured.map(\.formattedSerial)
         return primary
     }
 
-    private static func mergeEndpoints(
+    private static func mergeStructuredEndpoints(
         primary: ScrcpySessionModel,
         secondary: ScrcpySessionModel,
         preferSecondaryFirst: Bool
-    ) -> [String] {
-        let lists = preferSecondaryFirst
-            ? [secondary.normalizedKnownEndpoints, primary.normalizedKnownEndpoints]
-            : [primary.normalizedKnownEndpoints, secondary.normalizedKnownEndpoints]
-        var seen = Set<String>()
-        var out: [String] = []
-        for list in lists {
-            for ep in list {
-                let lower = ep.lowercased()
-                if !seen.contains(lower) {
-                    seen.insert(lower)
+    ) -> [DeviceEndpoint] {
+        let primaryList = primary.allSavedEndpoints
+        let secondaryList = secondary.allSavedEndpoints
+        let orderedLists = preferSecondaryFirst ? [secondaryList, primaryList] : [primaryList, secondaryList]
+
+        var out: [DeviceEndpoint] = []
+        var indexByID: [String: Int] = [:]
+        for list in orderedLists {
+            for ep in list where ep.isValid {
+                if let idx = indexByID[ep.id] {
+                    out[idx] = out[idx].merged(with: ep)
+                } else {
+                    indexByID[ep.id] = out.count
                     out.append(ep)
                 }
             }
@@ -1545,35 +1752,42 @@ class SessionManager {
         return consolidated.sessions.first(where: { $0.id == sessionId }) ?? session
     }
 
-    /// Updates ONLY an already-saved matching physical device's live endpoint without creating
-    /// any new card. Returns the updated session if a saved match existed, or `nil` otherwise.
+    /// Merges live discovered LAN/mDNS endpoints into an already-saved matching physical device
+    /// WITHOUT creating a new card and WITHOUT overwriting the session's original primary `host`/`port`.
+    /// Matches across both LAN and Tailscale-enabled saved cards that share the same physical device.
     @discardableResult
-    func updateEndpointForSavedDevice(
+    func mergeDiscoveredEndpointsForSavedDevice(
         canonicalKey: String?,
-        host: String,
-        port: String,
+        endpoints discoveredEndpoints: [DeviceEndpoint],
         serviceName: String?,
         inferredIdentity: DeviceIdentity?
     ) -> ScrcpySessionModel? {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty, !cleanPort.isEmpty else { return nil }
+        let validEndpoints = discoveredEndpoints.filter(\.isValid)
+        guard !validEndpoints.isEmpty else { return nil }
 
         var sessions = loadSessions()
         let serviceLower = serviceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let discoveredHosts = Set(validEndpoints.map { $0.host.lowercased() })
 
         let matchedIndex: Int? = {
             if let key = canonicalKey?.lowercased(), !key.isEmpty,
                let idx = sessions.firstIndex(where: {
-                   $0.deviceType == .adb && !$0.useTailscale && $0.isSamePhysicalDevice(as: key)
+                   $0.deviceType == .adb && $0.isSamePhysicalDevice(as: key)
                }) {
                 return idx
             }
             if let serviceLower, !serviceLower.isEmpty,
                let idx = sessions.firstIndex(where: {
-                   $0.deviceType == .adb && !$0.useTailscale &&
+                   $0.deviceType == .adb &&
                    ($0.discoveryServiceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == serviceLower)
                }) {
+                return idx
+            }
+            // Fallback: match saved LAN session sharing the same IP (e.g. manually added 5555 before serial probed)
+            if let idx = sessions.firstIndex(where: { session in
+                session.deviceType == .adb &&
+                session.allSavedEndpoints.contains(where: { $0.transport == .lan && discoveredHosts.contains($0.host.lowercased()) })
+            }) {
                 return idx
             }
             return nil
@@ -1581,41 +1795,94 @@ class SessionManager {
 
         guard let idx = matchedIndex else { return nil }
         let existing = sessions[idx]
-        var changed = false
+        let beforeEndpoints = existing.allSavedEndpoints
+        let beforeKey = existing.deviceCanonicalKey
+        let beforeService = existing.discoveryServiceName
+        let beforeIdentity = existing.deviceIdentity
 
-        if existing.hostReal.lowercased() != cleanHost.lowercased() || existing.port != cleanPort {
-            existing.recordEndpoint(host: cleanHost, port: cleanPort)
-            changed = true
+        for ep in validEndpoints {
+            // Strictly NEVER overwrite the original primary host/port!
+            existing.upsertEndpoint(ep, promotePrimary: false)
         }
-        if let key = canonicalKey?.lowercased(), !key.isEmpty, existing.deviceCanonicalKey != key {
+        if let key = canonicalKey?.lowercased(), !key.isEmpty {
             existing.deviceCanonicalKey = key
-            changed = true
         }
-        if let serviceName, !serviceName.isEmpty, existing.discoveryServiceName != serviceName {
+        if let serviceName, !serviceName.isEmpty {
             existing.discoveryServiceName = serviceName
-            changed = true
         }
         if let inferred = inferredIdentity, !inferred.isEmpty {
             let merged = existing.deviceIdentity?.merged(with: inferred) ?? inferred
-            if merged != existing.deviceIdentity {
-                existing.deviceIdentity = merged
-                if let mergedKey = merged.canonicalDeviceKey {
-                    existing.deviceCanonicalKey = mergedKey
-                }
-                changed = true
+            existing.deviceIdentity = merged
+            if let mergedKey = merged.canonicalDeviceKey {
+                existing.deviceCanonicalKey = mergedKey
             }
         }
 
+        let changed = (existing.allSavedEndpoints != beforeEndpoints) ||
+            (existing.deviceCanonicalKey != beforeKey) ||
+            (existing.discoveryServiceName != beforeService) ||
+            (existing.deviceIdentity != beforeIdentity)
+
         if changed {
             sessions[idx] = existing
-            if let data = try? JSONEncoder().encode(sessions) {
+            let consolidated = SessionDeviceIdentityOperations.consolidate(sessions)
+            if let data = try? JSONEncoder().encode(consolidated.sessions) {
                 writeSessionsDataAsync(data)
             }
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
             }
+            if let key = existing.effectiveCanonicalDeviceKey,
+               let merged = consolidated.sessions.first(where: { $0.effectiveCanonicalDeviceKey == key }) {
+                return merged
+            }
         }
         return existing
+    }
+
+    /// Updates ONLY an already-saved matching physical device's discovered endpoint list without creating
+    /// any new card and without overwriting the original primary `host`/`port`.
+    @discardableResult
+    func updateEndpointForSavedDevice(
+        canonicalKey: String?,
+        host: String,
+        port: String,
+        serviceName: String?,
+        inferredIdentity: DeviceIdentity?,
+        source: EndpointSource = .mdnsTLS
+    ) -> ScrcpySessionModel? {
+        guard let portNum = DeviceEndpointAddress.parseValidPort(port) else { return nil }
+        let ep = DeviceEndpoint(
+            host: host,
+            port: portNum,
+            transport: .lan,
+            source: source,
+            lastSeenAt: Date()
+        )
+        return mergeDiscoveredEndpointsForSavedDevice(
+            canonicalKey: canonicalKey,
+            endpoints: [ep],
+            serviceName: serviceName,
+            inferredIdentity: inferredIdentity
+        )
+    }
+
+    /// Records the actually connected endpoint & timestamp WITHOUT overwriting original primary `host`/`port`.
+    @discardableResult
+    func recordSuccessfulEndpoint(for sessionId: UUID, endpoint: DeviceEndpoint, at date: Date = Date()) -> ScrcpySessionModel? {
+        guard endpoint.isValid else { return nil }
+        var sessions = loadSessions()
+        guard let index = sessions.firstIndex(where: { $0.id == sessionId }) else {
+            return nil
+        }
+        sessions[index].recordSuccessfulEndpoint(endpoint, at: date)
+        if let data = try? JSONEncoder().encode(sessions) {
+            writeSessionsDataAsync(data)
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+        }
+        return sessions[index]
     }
 
     /// Records the most recent successful connection timestamp for a saved session without blocking main thread.

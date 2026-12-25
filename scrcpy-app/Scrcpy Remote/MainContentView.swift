@@ -46,7 +46,7 @@ struct MainContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var currentSceneID: String = UUID().uuidString
-    @State private var pendingSceneSwitchRequest: (session: ScrcpySession, virtualDesktop: Bool, activeTitle: String)? = nil
+    @State private var pendingSceneSwitchRequest: (session: ScrcpySession, virtualDesktop: Bool, forcedEndpoint: DeviceEndpoint?, activeTitle: String)? = nil
     @State private var showSceneSwitchConfirmation: Bool = false
     @State private var isActiveWindowsSheetPresented: Bool = false
 
@@ -102,11 +102,15 @@ struct MainContentView: View {
     }
 
     /// 连接到指定会话（带 iPadOS 多窗口安全隔离检查；DeX 虚拟桌面模式直接弹出 App 选择页）
-    private func connectToSession(_ session: ScrcpySession, virtualDesktopOverride: Bool = false) {
+    private func connectToSession(
+        _ session: ScrcpySession,
+        virtualDesktopOverride: Bool = false,
+        forcedEndpoint: DeviceEndpoint? = nil
+    ) {
         // Dismiss any active search keyboard before opening a session or app picker
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 
-        if virtualDesktopOverride || (session.sessionModel.deviceType == .adb && session.sessionModel.adbOptions.startNewDisplay) {
+        if forcedEndpoint == nil && (virtualDesktopOverride || (session.sessionModel.deviceType == .adb && session.sessionModel.adbOptions.startNewDisplay)) {
             ScrcpyHaptics.lightImpact()
             appLauncherSession = session
             isAppLauncherPushed = true
@@ -116,15 +120,19 @@ struct MainContentView: View {
         let decision = multiWindowCoordinator.evaluateLaunch(fromSceneID: currentSceneID)
         if case .confirmSwitchFromAnotherScene(let activeTitle) = decision,
            connectionManager.connectionStatus.isActive || connectionManager.isConnecting {
-            pendingSceneSwitchRequest = (session, virtualDesktopOverride, activeTitle)
+            pendingSceneSwitchRequest = (session, virtualDesktopOverride, forcedEndpoint, activeTitle)
             showSceneSwitchConfirmation = true
             return
         }
-        performConnectToSession(session, virtualDesktopOverride: virtualDesktopOverride)
+        performConnectToSession(session, virtualDesktopOverride: virtualDesktopOverride, forcedEndpoint: forcedEndpoint)
     }
 
-    private func performConnectToSession(_ session: ScrcpySession, virtualDesktopOverride: Bool = false) {
-        print("Connecting to session:", session.title, "virtualDesktop:", virtualDesktopOverride)
+    private func performConnectToSession(
+        _ session: ScrcpySession,
+        virtualDesktopOverride: Bool = false,
+        forcedEndpoint: DeviceEndpoint? = nil
+    ) {
+        print("Connecting to session:", session.title, "virtualDesktop:", virtualDesktopOverride, "forcedEndpoint:", forcedEndpoint?.formattedSerial ?? "auto")
         ScrcpyHaptics.mediumImpact()
 
         // 重置用户关闭标志，允许显示新的连接状态
@@ -135,6 +143,7 @@ struct MainContentView: View {
             session.sessionModel,
             sceneID: currentSceneID,
             virtualDesktopOverride: virtualDesktopOverride,
+            forcedEndpoint: forcedEndpoint,
             statusCallback: { status, message, isConnecting in
                 DispatchQueue.main.async {
                     print("📝 [MainContentView] Status callback received - Status: \(status.description), Message: \(message ?? "nil"), IsConnecting: \(isConnecting)")
@@ -202,6 +211,10 @@ struct MainContentView: View {
             return currentStatusMessage != nil
         }
 
+        if connectionManager.isAwaitingManualEndpointSelection {
+            return true
+        }
+
         if connectionManager.isConnecting {
             return true
         }
@@ -257,6 +270,9 @@ struct MainContentView: View {
                 },
                 onConnectSession: { session in
                     connectToSession(session)
+                },
+                onConnectEndpoint: { session, endpoint in
+                    connectToSession(session, forcedEndpoint: endpoint)
                 },
                 onConnectVirtualDesktop: { session in
                     // Do not spawn an empty desktop first — jump straight to the device's app picker
@@ -351,7 +367,16 @@ struct MainContentView: View {
                     session: ScrcpySession(sessionModel: connectionManager.currentSession ?? ScrcpySessionModel()),
                     connectionStatus: connectionManager.connectionStatus,
                     statusMessage: currentStatusMessage,
-                    onCancel: handleCancelConnection
+                    onCancel: handleCancelConnection,
+                    onRetryEndpoint: { endpoint in
+                        ScrcpyHaptics.mediumImpact()
+                        userDismissedConnection = false
+                        connectionManager.retryManualEndpoint(endpoint)
+                    },
+                    onReopenManualSelection: {
+                        ScrcpyHaptics.lightImpact()
+                        connectionManager.reopenManualEndpointSelection()
+                    }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
@@ -364,7 +389,7 @@ struct MainContentView: View {
             Button("Switch to This Window") {
                 if let req = pendingSceneSwitchRequest {
                     pendingSceneSwitchRequest = nil
-                    performConnectToSession(req.session, virtualDesktopOverride: req.virtualDesktop)
+                    performConnectToSession(req.session, virtualDesktopOverride: req.virtualDesktop, forcedEndpoint: req.forcedEndpoint)
                 }
             }
             Button("Cancel", role: .cancel) {

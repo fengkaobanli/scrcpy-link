@@ -272,31 +272,72 @@ public final class ADBMediaEncoderProbeService {
             return candidates
         }
 
-        // 2. Tailscale tunnel resolution
-        if context.useTailscale {
-            let tempSession = ScrcpySessionModel(host: cleanHost, port: String(context.port), sessionName: context.sessionName)
-            tempSession.id = context.sessionId
-            tempSession.useTailscale = true
-            guard let info = await SessionNetworking.shared.getConnectionInfo(for: tempSession),
-                  let infoPort = Self.parseValidPort(info.port) else {
-                return []
+        // 2. Unified multi-endpoint candidates (saved LAN + merged Tailscale + live discovered mDNS/LAN endpoints)
+        let savedSession = SessionManager.shared.getSession(id: context.sessionId)
+        let lookupSession: ScrcpySessionModel = {
+            if let saved = savedSession {
+                return saved
             }
-            appendCandidate(Self.formatSerial(host: info.host, port: infoPort), connectFirst: true, isLiveSession: false)
-            return candidates
+            let temp = ScrcpySessionModel(host: "adb://\(cleanHost)", port: String(context.port), sessionName: context.sessionName)
+            temp.id = context.sessionId
+            temp.useTailscale = context.useTailscale
+            temp.deviceCanonicalKey = context.canonicalDeviceKey
+            temp.discoveryServiceName = context.discoveryServiceName
+            return temp
+        }()
+
+        // Ensure explicitly entered host/port in editor is also considered
+        let discovered = ADBDiscoveryService.shared.activeDiscoveredEndpoints(for: lookupSession)
+        let unifiedCandidates = DeviceEndpointResolver.collectCandidates(for: lookupSession, discoveredEndpoints: discovered)
+
+        // Prioritize TCP-reachable LAN candidates first using lock-free concurrent probe
+        let lanEntries = unifiedCandidates.filter { $0.endpoint.transport == .lan }
+        let tailscaleEntries = unifiedCandidates.filter { $0.endpoint.transport == .tailscale }
+
+        if !lanEntries.isEmpty {
+            let probeSummary = await DeviceEndpointResolver.shared.probeHomeCardLANStatus(for: lookupSession, timeout: 1.0)
+            let reachableLAN = lanEntries
+                .compactMap { entry -> (DeviceCandidateEntry, Double)? in
+                    guard let rtt = probeSummary.rttByEndpointID[entry.endpoint.id] else { return nil }
+                    return (entry, rtt)
+                }
+                .sorted { $0.1 < $1.1 }
+            for (entry, _) in reachableLAN {
+                appendCandidate(entry.endpoint.formattedSerial, connectFirst: true, isLiveSession: false)
+            }
+            for entry in lanEntries {
+                appendCandidate(entry.endpoint.formattedSerial, connectFirst: true, isLiveSession: false)
+            }
         }
 
-        // 3. Latest mDNS discovered endpoint for this physical device (avoids stale random port)
-        let lookupSession = ScrcpySessionModel(host: cleanHost, port: String(context.port), sessionName: context.sessionName)
-        lookupSession.id = context.sessionId
-        lookupSession.deviceCanonicalKey = context.canonicalDeviceKey
-        lookupSession.discoveryServiceName = context.discoveryServiceName
-        if let discovered = ADBDiscoveryService.shared.activeDiscoveredEndpoint(for: lookupSession),
-           discovered.port >= 1, discovered.port <= 65535 {
-            appendCandidate(Self.formatSerial(host: discovered.host, port: discovered.port), connectFirst: true, isLiveSession: false)
+        // Configured / entered endpoint fallback (if LAN)
+        if !context.useTailscale {
+            appendCandidate(Self.formatSerial(host: cleanHost, port: context.port), connectFirst: true, isLiveSession: false)
         }
 
-        // 4. Configured / entered endpoint fallback
-        appendCandidate(Self.formatSerial(host: cleanHost, port: context.port), connectFirst: true, isLiveSession: false)
+        // Tailscale endpoints (either explicit context.useTailscale or merged Tailscale fallback when enabled)
+        let shouldIncludeTailscale = context.useTailscale || (!tailscaleEntries.isEmpty && lookupSession.autoFallbackToTailscale)
+        if shouldIncludeTailscale && TailscaleManager.shared.isConfigurationValid() {
+            var tsTargets: [(host: String, port: Int)] = []
+            if context.useTailscale {
+                tsTargets.append((cleanHost, context.port))
+            }
+            for entry in tailscaleEntries {
+                if !tsTargets.contains(where: { $0.host.lowercased() == entry.endpoint.host.lowercased() && $0.port == entry.endpoint.port }) {
+                    tsTargets.append((entry.endpoint.host, entry.endpoint.port))
+                }
+            }
+            for target in tsTargets {
+                if let info = await SessionNetworking.shared.getTailscaleConnectionInfo(
+                    sessionId: context.sessionId,
+                    remoteHost: target.host,
+                    remotePort: target.port
+                ), let infoPort = Self.parseValidPort(info.port) {
+                    appendCandidate(Self.formatSerial(host: info.host, port: infoPort), connectFirst: true, isLiveSession: false)
+                }
+            }
+        }
+
         return candidates
     }
 

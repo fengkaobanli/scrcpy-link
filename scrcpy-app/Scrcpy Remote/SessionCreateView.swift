@@ -42,6 +42,12 @@ struct SessionCreateView: View {
     @State private var identityProbeStatusMessage: String? = nil
     @State private var identityProbeSucceeded: Bool = true
     @State private var showingQRPairing: Bool = false
+    @State private var savedEndpoints: [DeviceEndpoint] = []
+    @State private var autoFallbackToTailscale: Bool = true
+    @State private var showAddEndpointEditor: Bool = false
+    @State private var newEndpointHost: String = ""
+    @State private var newEndpointPort: String = "5555"
+    @State private var newEndpointTransport: EndpointTransport = .lan
     @ObservedObject private var discoveryService = ADBDiscoveryService.shared
     private let isEditMode: Bool
     
@@ -97,6 +103,8 @@ struct SessionCreateView: View {
         _virtualDisplayAutoFit = State(initialValue: sessionModel.adbOptions.virtualDisplayAutoFitWindow)
         _virtualDisplayDPIMode = State(initialValue: VirtualDisplayDPIMode(rawValue: sessionModel.adbOptions.virtualDisplayDPIPreset) ?? .autoTablet)
         _recognizedIdentity = State(initialValue: sessionModel.effectiveIdentity)
+        _savedEndpoints = State(initialValue: sessionModel.allSavedEndpoints)
+        _autoFallbackToTailscale = State(initialValue: sessionModel.autoFallbackToTailscale)
         isEditMode = true
     }
 
@@ -379,6 +387,155 @@ struct SessionCreateView: View {
                             .foregroundColor(identityProbeSucceeded ? .secondary : .orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                }
+            }
+
+            // Multi-Endpoint Management Section (LAN + Tailscale unified under one device)
+            Section(
+                header: HStack {
+                    Text("Device Endpoints")
+                    Spacer()
+                    Text("\(savedEndpoints.count)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundColor(.secondary)
+                },
+                footer: Text("Connecting automatically probes all LAN/mDNS endpoints concurrently and falls back to Tailscale only when enabled below. Successful connections never overwrite your original primary address.")
+            ) {
+                ForEach(savedEndpoints) { ep in
+                    let isPrimary = ep.endpointKey == DeviceEndpointAddress.formatSerial(host: hostInput, port: portInput).lowercased()
+                    let isLastConnected = sessionModel.lastConnectedEndpoint?.lowercased() == ep.endpointKey
+
+                    HStack(spacing: 10) {
+                        Image(systemName: ep.transport.symbolName)
+                            .font(.subheadline)
+                            .foregroundColor(ep.transport == .tailscale ? .indigo : .teal)
+                            .frame(width: 22)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(ep.formattedSerial)
+                                .font(.subheadline.monospaced())
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            HStack(spacing: 5) {
+                                Text(ep.transport.localizedTitle)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(ep.transport == .tailscale ? .indigo : .teal)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background((ep.transport == .tailscale ? Color.indigo : Color.teal).opacity(0.14), in: Capsule())
+
+                                if isPrimary {
+                                    Text("Primary")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                                }
+                                if isLastConnected {
+                                    Text("Last Connected")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(.green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.green.opacity(0.14), in: Capsule())
+                                }
+                                if ep.source != .manual && ep.source != .tailscale {
+                                    Text(ep.source.localizedBadgeTitle)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(.blue)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.blue.opacity(0.14), in: Capsule())
+                                }
+                            }
+
+                            if let successAt = ep.lastSuccessAt {
+                                Text(String(
+                                    format: NSLocalizedString("Last connected %@", comment: "Endpoint last success relative time"),
+                                    RelativeDateTimeFormatter().localizedString(for: successAt, relativeTo: Date())
+                                ))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if savedEndpoints.count > 1 {
+                            Button(role: .destructive) {
+                                ScrcpyHaptics.lightImpact()
+                                removeSavedEndpoint(ep)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.red)
+                                    .padding(6)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(Text("Delete"))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                if showAddEndpointEditor {
+                    VStack(alignment: .leading, spacing: 10) {
+                        TextField("IP Address or Hostname", text: $newEndpointHost)
+                            .textContentType(.URL)
+                            .autocorrectionDisabled()
+                            .autocapitalization(.none)
+                        TextField("Port", text: $newEndpointPort)
+                            .keyboardType(.numberPad)
+                        Picker("Network", selection: $newEndpointTransport) {
+                            Text("LAN").tag(EndpointTransport.lan)
+                            Text("Tailscale").tag(EndpointTransport.tailscale)
+                        }
+                        .pickerStyle(.segmented)
+
+                        HStack(spacing: 12) {
+                            Button("Cancel") {
+                                showAddEndpointEditor = false
+                                newEndpointHost = ""
+                                newEndpointPort = effectiveDeviceType == .vnc ? "5900" : "5555"
+                                newEndpointTransport = .lan
+                            }
+                            .foregroundColor(.secondary)
+                            .buttonStyle(.borderless)
+
+                            Spacer()
+
+                            Button("Add") {
+                                addCustomEndpointFromDraft()
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.accentColor)
+                            .buttonStyle(.borderless)
+                            .disabled(newEndpointHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isValidPort(newEndpointPort))
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        newEndpointPort = effectiveDeviceType == .vnc ? "5900" : "5555"
+                        showAddEndpointEditor = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "plus.circle.fill")
+                                .foregroundColor(.accentColor)
+                            Text("Add Additional Address")
+                                .foregroundColor(.accentColor)
+                        }
+                    }
+                }
+
+                if useTailscale || savedEndpoints.contains(where: { $0.transport == .tailscale }) {
+                    Toggle("Auto-Fallback to Tailscale when LAN Fails", isOn: $autoFallbackToTailscale)
+                        .onChange(of: autoFallbackToTailscale) { newValue in
+                            sessionModel.autoFallbackToTailscale = newValue
+                        }
                 }
             }
                 
@@ -757,6 +914,8 @@ struct SessionCreateView: View {
                 virtualDisplayAutoFit = sessionModel.adbOptions.virtualDisplayAutoFitWindow
                 virtualDisplayDPIMode = VirtualDisplayDPIMode(rawValue: sessionModel.adbOptions.virtualDisplayDPIPreset) ?? .autoTablet
                 recognizedIdentity = sessionModel.effectiveIdentity
+                savedEndpoints = sessionModel.allSavedEndpoints
+                autoFallbackToTailscale = sessionModel.autoFallbackToTailscale
             }
             .onChange(of: hostInput) { newValue in
                 // If user types explicit scheme, ignore any previous force toggle
@@ -880,11 +1039,58 @@ struct SessionCreateView: View {
         if !service.serviceName.isEmpty {
             sessionModel.discoveryServiceName = service.serviceName
         }
+        for ep in service.structuredEndpoints {
+            if !savedEndpoints.contains(where: { $0.id == ep.id }) {
+                savedEndpoints.append(ep)
+            }
+        }
         if let inferred = service.inferredIdentity, !inferred.isEmpty {
             sessionModel.deviceIdentity = inferred
             recognizedIdentity = inferred
         }
         probeCurrentDeviceIdentity()
+    }
+
+    private func addCustomEndpointFromDraft() {
+        let cleanHost = DeviceEndpointAddress.normalizeHost(newEndpointHost)
+        guard !cleanHost.isEmpty,
+              let portNum = DeviceEndpointAddress.parseValidPort(newEndpointPort) else {
+            return
+        }
+        if newEndpointTransport == .tailscale && appSettings.tailscaleAuthKey.isEmpty {
+            showingTailscaleAuth = true
+            return
+        }
+        let source: EndpointSource = newEndpointTransport == .tailscale ? .tailscale : .manual
+        let ep = DeviceEndpoint(
+            host: cleanHost,
+            port: portNum,
+            transport: newEndpointTransport,
+            source: source,
+            lastSeenAt: Date()
+        )
+        if let idx = savedEndpoints.firstIndex(where: { $0.id == ep.id }) {
+            savedEndpoints[idx] = savedEndpoints[idx].merged(with: ep)
+        } else {
+            savedEndpoints.append(ep)
+        }
+        ScrcpyHaptics.lightImpact()
+        newEndpointHost = ""
+        newEndpointPort = effectiveDeviceType == .vnc ? "5900" : "5555"
+        newEndpointTransport = .lan
+        showAddEndpointEditor = false
+    }
+
+    private func removeSavedEndpoint(_ endpoint: DeviceEndpoint) {
+        savedEndpoints.removeAll { $0.id == endpoint.id }
+        let currentPrimaryKey = DeviceEndpointAddress.formatSerial(host: hostInput, port: portInput).lowercased()
+        if endpoint.endpointKey == currentPrimaryKey, let next = savedEndpoints.first {
+            let prefix = effectiveDeviceType == .vnc ? "vnc://" : "adb://"
+            hostInput = "\(prefix)\(next.host)"
+            portInput = String(next.port)
+            useTailscale = (next.transport == .tailscale)
+            sessionModel.useTailscale = useTailscale
+        }
     }
     
     private func setLocalScreenSize() {
@@ -988,8 +1194,9 @@ struct SessionCreateView: View {
             }
         }
         
-        // Check Tailscale configuration
-        if sessionModel.useTailscale && appSettings.tailscaleAuthKey.isEmpty {
+        // Check Tailscale configuration (either primary or any added Tailscale endpoint when fallback enabled)
+        let hasTailscale = sessionModel.useTailscale || savedEndpoints.contains { $0.transport == .tailscale }
+        if hasTailscale && appSettings.tailscaleAuthKey.isEmpty {
             validationErrorMessage = NSLocalizedString("Tailscale authentication is required but not configured.", comment: "Validation: tailscale not configured")
             return false
         }
@@ -1096,8 +1303,36 @@ struct SessionCreateView: View {
     }
 
     private func syncInputsToSessionModel() {
+        // Preserve previous primary endpoint in `savedEndpoints` before changing primary so history is never lost
+        if let oldPrimary = sessionModel.primaryEndpoint,
+           !savedEndpoints.contains(where: { $0.id == oldPrimary.id }) {
+            savedEndpoints.append(oldPrimary)
+        }
+
         sessionModel.host = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
         sessionModel.port = portInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        sessionModel.useTailscale = useTailscale
+        sessionModel.autoFallbackToTailscale = autoFallbackToTailscale
+
+        // Rebuild structured endpoints: put current primary first, keep all remaining saved endpoints
+        var finalEndpoints: [DeviceEndpoint] = []
+        if let newPrimary = sessionModel.primaryEndpoint {
+            if let existing = savedEndpoints.first(where: { $0.id == newPrimary.id }) {
+                finalEndpoints.append(newPrimary.merged(with: existing))
+            } else {
+                finalEndpoints.append(newPrimary)
+            }
+        }
+        for ep in savedEndpoints where ep.isValid {
+            if let idx = finalEndpoints.firstIndex(where: { $0.id == ep.id }) {
+                finalEndpoints[idx] = finalEndpoints[idx].merged(with: ep)
+            } else {
+                finalEndpoints.append(ep)
+            }
+        }
+        sessionModel.endpoints = finalEndpoints
+        sessionModel.knownEndpoints = finalEndpoints.map(\.formattedSerial)
+
         let trimmedName = sessionModel.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
         sessionModel.sessionName = trimmedName
         sessionModel.hasCustomSessionName = !trimmedName.isEmpty

@@ -43,12 +43,16 @@
     if (self) {
         _session = session;
         
-        // Extract device serial from session
+        // Extract device serial from session (brackets IPv6 literals for ADB serials)
         _hostName = session[@"hostReal"];
         _port = session[@"port"];
         if (_hostName && _port) {
-            _deviceSerial = [NSString stringWithFormat:@"%@:%@", _hostName, _port];
-            LOG_DEBUG("Initialized with device: %s:%s", [_hostName UTF8String], [_port UTF8String]);
+            NSString *formattedHost = _hostName;
+            if ([formattedHost containsString:@":"] && ![formattedHost hasPrefix:@"["]) {
+                formattedHost = [NSString stringWithFormat:@"[%@]", formattedHost];
+            }
+            _deviceSerial = [NSString stringWithFormat:@"%@:%@", formattedHost, _port];
+            LOG_DEBUG("Initialized with device: %s", [_deviceSerial UTF8String]);
         } else {
             LOG_DEBUG("Warning: Invalid session parameters hostReal=%s, port=%s", 
                      [_hostName UTF8String] ?: "nil", 
@@ -533,8 +537,8 @@
     // "error: more than one device/emulator" or contend needlessly against unrelated devices.
     NSDate *startTime = [NSDate date];
     NSArray<NSString *> *commandArgs = nil;
-    if (self.hostName.length > 0 && self.port.length > 0) {
-        NSString *serial = [NSString stringWithFormat:@"%@:%@", self.hostName, self.port];
+    if (self.deviceSerial.length > 0) {
+        NSString *serial = self.deviceSerial;
         LOG_DEBUG("Running ADB command: adb -s %s shell echo ping", [serial UTF8String]);
         commandArgs = @[@"-s", serial, @"shell", @"echo", @"ping"];
     } else {

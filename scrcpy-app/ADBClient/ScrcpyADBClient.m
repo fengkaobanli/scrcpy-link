@@ -258,7 +258,11 @@ void ScrcpyTryResetVideo(void) {
     
     NSString *host = arguments[@"hostReal"];
     NSString *port = arguments[@"port"];
-    NSString *serial = [NSString stringWithFormat:@"%@:%@", host, port];
+    NSString *formattedHost = host ?: @"";
+    if ([formattedHost containsString:@":"] && ![formattedHost hasPrefix:@"["]) {
+        formattedHost = [NSString stringWithFormat:@"[%@]", formattedHost];
+    }
+    NSString *serial = [NSString stringWithFormat:@"%@:%@", formattedHost, port];
 
     // Update session completion and arguments
     self.sessionCompletion = completion;

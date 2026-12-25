@@ -50,7 +50,7 @@ struct ScrcpySession: Codable, Identifiable {
     }
 
     var addressDisplay: String {
-        "\(sessionModel.hostReal):\(sessionModel.port)"
+        sessionModel.preferredDisplayAddress
     }
 
     var protocolDisplayName: String {
@@ -115,6 +115,7 @@ struct SessionsView: View {
     var onRenameGroup: ((String, String) -> Void)? = nil
     var onClearGroup: ((String) -> Void)? = nil
     var onConnectSession: ((ScrcpySession) -> Void)?
+    var onConnectEndpoint: ((ScrcpySession, DeviceEndpoint) -> Void)? = nil
     var onConnectVirtualDesktop: ((ScrcpySession) -> Void)? = nil
     var onOpenAppLauncher: ((ScrcpySession) -> Void)? = nil
     var onEditSession: ((ScrcpySession) -> Void)?
@@ -135,7 +136,9 @@ struct SessionsView: View {
     @State private var probingIdentitySessionIds: Set<UUID> = []
     @State private var identityFeedbacks: [UUID: IdentityFeedbackBanner] = [:]
     @State private var latencyResults: [UUID: Double] = [:]
+    @State private var endpointLatencies: [UUID: [String: Double]] = [:]
     @State private var latencyErrors: [UUID: String] = [:]
+    @State private var expandedLANDeviceIDs: Set<String> = []
     @State private var isRefreshing: Bool = false
     @State private var showingDeleteAlert = false
     @State private var sessionToDelete: ScrcpySession? = nil
@@ -182,7 +185,7 @@ struct SessionsView: View {
                 session.deviceIdentity?.resolvedModelDisplay,
                 session.deviceIdentity?.model,
                 session.deviceIdentity?.resolvedDeviceName
-            ]
+            ] + session.sessionModel.normalizedKnownEndpoints.map { Optional($0) }
             return haystackParts.compactMap { $0?.lowercased() }.contains { $0.contains(query) }
         }
         guard listPrefs.sortOrder != .custom else { return filtered }
@@ -443,6 +446,7 @@ struct SessionsView: View {
         SessionHomeCardView(
             session: session,
             latencyMs: latencyResults[session.id],
+            endpointLatencies: endpointLatencies[session.id] ?? [:],
             hasLatencyError: latencyErrors[session.id] != nil,
             isTestingLatency: testingLatencySessionId == session.id,
             isProbingIdentity: probingIdentitySessionIds.contains(session.id),
@@ -490,6 +494,13 @@ struct SessionsView: View {
             },
             onConnect: {
                 onConnectSession?(session)
+            },
+            onConnectEndpoint: { endpoint in
+                if let onConnectEndpoint {
+                    onConnectEndpoint(session, endpoint)
+                } else {
+                    onConnectSession?(session)
+                }
             },
             onConnectVirtualDesktop: {
                 onConnectVirtualDesktop?(session)
@@ -1134,7 +1145,10 @@ struct SessionsView: View {
             for: service.inferredIdentity?.resolvedManufacturer,
             deviceType: .adb
         )
-        let extraCount = service.alternateEndpoints.count
+        let allEndpoints = service.structuredEndpoints
+        let extraCount = max(0, allEndpoints.count - 1)
+        let isExpanded = expandedLANDeviceIDs.contains(service.id)
+
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 ManufacturerLogoBadgeView(
@@ -1155,12 +1169,31 @@ struct SessionsView: View {
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                         if extraCount > 0 {
-                            Text("+\(extraCount)")
-                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            Button {
+                                ScrcpyHaptics.selectionChanged()
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                    if isExpanded {
+                                        expandedLANDeviceIDs.remove(service.id)
+                                    } else {
+                                        expandedLANDeviceIDs.insert(service.id)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(String(
+                                        format: NSLocalizedString("%d Addresses", comment: "Multi-endpoint count button"),
+                                        allEndpoints.count
+                                    ))
+                                    .font(.system(size: 10, weight: .bold))
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 8, weight: .bold))
+                                }
                                 .foregroundColor(.teal)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
                                 .background(Color.teal.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -1168,6 +1201,44 @@ struct SessionsView: View {
                 Spacer(minLength: 4)
 
                 MetadataCapsuleTag(service.kind.localizedBadgeTitle, tint: .teal)
+            }
+
+            if isExpanded && allEndpoints.count > 1 {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(allEndpoints) { ep in
+                        Button {
+                            ScrcpyHaptics.mediumImpact()
+                            let tempModel = discoveryService.makeTemporarySession(for: service)
+                            let wrapped = ScrcpySession(sessionModel: tempModel)
+                            if let onConnectEndpoint {
+                                onConnectEndpoint(wrapped, ep)
+                            } else {
+                                onConnectSession?(wrapped)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 6, height: 6)
+                                Text(ep.formattedSerial)
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundColor(.teal)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Color(UIColor.tertiarySystemFill).opacity(0.65))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             HStack(spacing: 8) {
@@ -1489,6 +1560,9 @@ struct SessionsView: View {
         newSessionModel.id = UUID()
         newSessionModel.deviceId = UUID()
         newSessionModel.useTailscale = source.useTailscale
+        newSessionModel.endpoints = source.allSavedEndpoints
+        newSessionModel.knownEndpoints = source.normalizedKnownEndpoints
+        newSessionModel.autoFallbackToTailscale = source.autoFallbackToTailscale
         newSessionModel.vncOptions = source.vncOptions
         newSessionModel.adbOptions = source.adbOptions
         newSessionModel.deviceIdentity = source.deviceIdentity
@@ -1575,11 +1649,12 @@ struct SessionsView: View {
         }
 
         let session = sessions[index]
-        if !session.sessionModel.useTailscale {
+        let hasLANEndpoint = session.sessionModel.allSavedEndpoints.contains { $0.transport == .lan }
+        if hasLANEndpoint {
             testLatency(for: session)
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             testSessionsSequentially(sessions: sessions, index: index + 1)
         }
     }
@@ -1589,7 +1664,33 @@ struct SessionsView: View {
         latencyErrors[session.id] = nil
         testingLatencySessionId = session.id
 
-        if session.sessionModel.useTailscale {
+        let savedLAN = session.sessionModel.allSavedEndpoints.filter { $0.transport == .lan }
+        let discoveredLAN = discoveryService.activeDiscoveredEndpoints(for: session.sessionModel)
+        let savedTailscale = session.sessionModel.allSavedEndpoints.filter { $0.transport == .tailscale }
+
+        // Multi-endpoint LAN/mDNS concurrent lock-free probe first
+        if !savedLAN.isEmpty || !discoveredLAN.isEmpty {
+            Task {
+                let summary = await DeviceEndpointResolver.shared.probeHomeCardLANStatus(for: session.sessionModel, timeout: 1.0)
+                await MainActor.run {
+                    self.endpointLatencies[session.id] = summary.rttByEndpointID
+                    if let bestRTT = summary.bestRTTMs {
+                        self.latencyResults[session.id] = bestRTT
+                        self.latencyErrors[session.id] = nil
+                        self.testingLatencySessionId = nil
+                        return
+                    }
+                    // If no LAN endpoint responded and this is a Tailscale-primary card without LAN reachability,
+                    // surface Offline without auto-spawning tsnet during background auto-test.
+                    self.latencyErrors[session.id] = NSLocalizedString("Offline", comment: "Latency offline")
+                    self.testingLatencySessionId = nil
+                }
+            }
+            return
+        }
+
+        // Pure Tailscale-only card: probe via Tailscale tunnel using the resolved forwarded host/port
+        if let tsEndpoint = savedTailscale.first ?? session.sessionModel.primaryEndpoint {
             guard TailscaleManager.shared.isConfigurationValid() else {
                 latencyErrors[session.id] = NSLocalizedString("Tailscale not configured. Please set Auth Key in Settings.", comment: "Latency test error")
                 testingLatencySessionId = nil
@@ -1597,7 +1698,11 @@ struct SessionsView: View {
             }
 
             Task {
-                guard let connectionInfo = await SessionNetworking.shared.getConnectionInfo(for: session.sessionModel) else {
+                guard let connectionInfo = await SessionNetworking.shared.getTailscaleConnectionInfo(
+                    sessionId: session.sessionModel.id,
+                    remoteHost: tsEndpoint.host,
+                    remotePort: tsEndpoint.port
+                ) else {
                     await MainActor.run {
                         let manager = TailscaleManager.shared
                         if !manager.isConfigurationValid() {
@@ -1627,10 +1732,29 @@ struct SessionsView: View {
         }
     }
 
+    /// Builds ADBLatencyTester session dictionary overriding `hostReal`/`port` with the resolved
+    /// (e.g. Tailscale-forwarded `127.0.0.1:<localPort>`) endpoint so Tailscale ADB latency probes
+    /// never ignore the forwarded tunnel address.
+    static func latencyTestSessionDictionary(
+        for sessionModel: ScrcpySessionModel,
+        resolvedHost: String,
+        resolvedPort: String
+    ) -> [String: Any] {
+        var dict = sessionModel.toDict()
+        dict["hostReal"] = DeviceEndpointAddress.normalizeHost(resolvedHost)
+        dict["port"] = resolvedPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        return dict
+    }
+
     private func performLatencyTest(for session: ScrcpySession, host: String, port: String, completion: (() -> Void)? = nil) {
         switch session.sessionModel.deviceType {
         case .adb:
-            let tester = ADBLatencyTester(session: session.sessionModel.toDict())
+            let dict = Self.latencyTestSessionDictionary(
+                for: session.sessionModel,
+                resolvedHost: host,
+                resolvedPort: port
+            )
+            let tester = ADBLatencyTester(session: dict)
             tester.testAverageLatency(withCount: 1) { latency, error in
                 DispatchQueue.main.async {
                     self.handleLatencyTestResult(for: session, latency: latency, error: error)
@@ -1747,6 +1871,7 @@ private struct SessionReorderDropDelegate: DropDelegate {
 private struct SessionHomeCardView: View {
     let session: ScrcpySession
     let latencyMs: Double?
+    let endpointLatencies: [String: Double]
     let hasLatencyError: Bool
     let isTestingLatency: Bool
     let isProbingIdentity: Bool
@@ -1765,6 +1890,7 @@ private struct SessionHomeCardView: View {
     let onCreateNewGroupForSession: () -> Void
     let onEnterManageMode: () -> Void
     let onConnect: () -> Void
+    let onConnectEndpoint: (DeviceEndpoint) -> Void
     let onConnectVirtualDesktop: () -> Void
     let onOpenAppLauncher: () -> Void
     let onTapLatency: () -> Void
@@ -1776,10 +1902,29 @@ private struct SessionHomeCardView: View {
     let onCopyURLScheme: () -> Void
     let onDelete: () -> Void
 
+    @ObservedObject private var discoveryService = ADBDiscoveryService.shared
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isEndpointsExpanded: Bool = false
 
     private var brand: DeviceBrandProfile {
         session.brandProfile
+    }
+
+    private var allMergedEndpoints: [DeviceCandidateEntry] {
+        DeviceEndpointResolver.collectCandidates(
+            for: session.sessionModel,
+            discoveredEndpoints: discoveryService.activeDiscoveredEndpoints(for: session.sessionModel)
+        )
+    }
+
+    private var preferredPreviewEndpoint: DeviceEndpoint? {
+        session.sessionModel.preferredDisplayEndpoint ?? allMergedEndpoints.first?.endpoint
+    }
+
+    private var isPreviewEndpointOnline: Bool {
+        guard let ep = preferredPreviewEndpoint else { return latencyMs != nil }
+        if endpointLatencies[ep.id] != nil { return true }
+        return allMergedEndpoints.first(where: { $0.endpoint.id == ep.id })?.isLiveDiscovered == true
     }
 
     private var relativeLastConnectedText: String? {
@@ -1850,38 +1995,6 @@ private struct SessionHomeCardView: View {
 
                 // Middle Metadata Tags: Manufacturer / Model / Protocol / Tailscale
                 metadataPillsRow
-
-                // Address & Last Connected Info Row
-                HStack(spacing: 6) {
-                    Image(systemName: session.sessionModel.useTailscale ? "network" : "dot.radiowaves.left.and.right")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.secondary)
-
-                    Text(session.addressDisplay)
-                        .font(.caption.monospaced())
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Spacer(minLength: 6)
-
-                    if let lastConnected = relativeLastConnectedText {
-                        HStack(spacing: 3) {
-                            Image(systemName: "clock")
-                                .font(.system(size: 10))
-                            Text(lastConnected)
-                                .font(.caption2)
-                        }
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(Color(UIColor.tertiarySystemFill).opacity(colorScheme == .dark ? 0.55 : 0.7))
-                )
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -1891,6 +2004,9 @@ private struct SessionHomeCardView: View {
                     onConnect()
                 }
             }
+
+            // Address Preview & Inline Expandable Multi-Endpoint Drawer (outside card tap gesture so expand/direct-tap never collide)
+            endpointsSummaryAndDrawerSection
 
             if let feedback = identityFeedback {
                 HStack(spacing: 7) {
@@ -2198,6 +2314,180 @@ private struct SessionHomeCardView: View {
 
     // MARK: - Subcomponents
 
+    private var endpointsSummaryAndDrawerSection: some View {
+        let entries = allMergedEndpoints
+        let previewTransport = preferredPreviewEndpoint?.transport ?? (session.sessionModel.useTailscale ? .tailscale : .lan)
+        let showingLastConnectedBadge = session.sessionModel.lastConnectedEndpointModel != nil
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if isPreviewEndpointOnline {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                }
+
+                Image(systemName: previewTransport == .tailscale ? "network" : "dot.radiowaves.left.and.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(previewTransport == .tailscale ? .indigo : .secondary)
+
+                Text(session.addressDisplay)
+                    .font(.caption.monospaced())
+                    .foregroundColor(.primary.opacity(0.86))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if showingLastConnectedBadge {
+                    Text(NSLocalizedString("Last", comment: "Short badge indicating last connected address"))
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                if entries.count > 1 && !isManagingList {
+                    Button {
+                        ScrcpyHaptics.selectionChanged()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            isEndpointsExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(
+                                isEndpointsExpanded
+                                    ? NSLocalizedString("Collapse", comment: "Collapse endpoints list button")
+                                    : String(
+                                        format: NSLocalizedString("%d Addresses", comment: "Multi-endpoint count button"),
+                                        entries.count
+                                    )
+                            )
+                            .font(.system(size: 11, weight: .semibold))
+                            Image(systemName: isEndpointsExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else if let lastConnected = relativeLastConnectedText {
+                    HStack(spacing: 3) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 10))
+                        Text(lastConnected)
+                            .font(.caption2)
+                    }
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color(UIColor.tertiarySystemFill).opacity(colorScheme == .dark ? 0.55 : 0.7))
+            )
+
+            if isEndpointsExpanded && entries.count > 1 && !isManagingList {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(entries, id: \.endpoint.id) { entry in
+                        expandedEndpointRow(entry)
+                    }
+                }
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(UIColor.tertiarySystemFill).opacity(colorScheme == .dark ? 0.38 : 0.45))
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private func expandedEndpointRow(_ entry: DeviceCandidateEntry) -> some View {
+        let ep = entry.endpoint
+        let rtt = endpointLatencies[ep.id]
+        let isOnline = (rtt != nil) || entry.isLiveDiscovered
+
+        return Button {
+            ScrcpyHaptics.mediumImpact()
+            onConnectEndpoint(ep)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(isOnline ? Color.green : Color.secondary.opacity(0.35))
+                        .frame(width: 7, height: 7)
+
+                    Text(ep.formattedSerial)
+                        .font(.caption.monospaced().weight(.medium))
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    if let rtt {
+                        Text("\(Int(rtt))ms")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundColor(latencyColor(for: rtt))
+                    }
+
+                    Image(systemName: "play.circle.fill")
+                        .font(.subheadline)
+                        .foregroundColor(brand.accentColor)
+                }
+
+                HStack(spacing: 5) {
+                    endpointInlineTag(
+                        ep.transport.localizedTitle,
+                        tint: ep.transport == .tailscale ? .indigo : .teal
+                    )
+                    if entry.isLastConnected {
+                        endpointInlineTag(
+                            NSLocalizedString("Last Connected", comment: "Endpoint role badge: last connected"),
+                            tint: .green
+                        )
+                    }
+                    if entry.isPrimaryOriginal {
+                        endpointInlineTag(
+                            NSLocalizedString("Primary", comment: "Endpoint role badge: original primary"),
+                            tint: .secondary
+                        )
+                    }
+                    if entry.isLiveDiscovered {
+                        endpointInlineTag(
+                            NSLocalizedString("Online", comment: "Live online endpoint badge"),
+                            tint: .green
+                        )
+                    }
+                    if ep.source != .manual && ep.source != .tailscale {
+                        endpointInlineTag(ep.source.localizedBadgeTitle, tint: .blue)
+                    }
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(colorScheme == .dark ? 0.85 : 0.95))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func endpointInlineTag(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(tint.opacity(0.14), in: Capsule())
+    }
+
     private var deviceBrandBadge: some View {
         ZStack(alignment: .bottomTrailing) {
             ManufacturerLogoBadgeView(
@@ -2267,21 +2557,11 @@ private struct SessionHomeCardView: View {
 
                 // Live LAN presence indicator (matched by canonical device identity across IP/port changes)
                 if session.sessionModel.deviceType == .adb,
-                   !session.sessionModel.useTailscale,
-                   ADBDiscoveryService.shared.activeDiscoveredEndpoint(for: session.sessionModel) != nil {
+                   discoveryService.activeDiscoveredEndpoint(for: session.sessionModel) != nil {
                     MetadataCapsuleTag(
                         NSLocalizedString("LAN Online", comment: "Saved device card online badge"),
                         systemImage: "dot.radiowaves.left.and.right",
                         tint: .green
-                    )
-                }
-
-                // Multi-endpoint unified indicator when one device has been seen at multiple IPs/ports
-                if session.sessionModel.normalizedKnownEndpoints.count > 1 {
-                    MetadataCapsuleTag(
-                        "\(session.sessionModel.normalizedKnownEndpoints.count) IPs",
-                        systemImage: "link",
-                        tint: .indigo
                     )
                 }
 
@@ -2303,8 +2583,8 @@ private struct SessionHomeCardView: View {
                     )
                 }
 
-                // Tailscale tag
-                if session.sessionModel.useTailscale {
+                // Tailscale tag (shown whenever this device has any Tailscale endpoint)
+                if session.sessionModel.hasTailscaleEndpoint {
                     MetadataCapsuleTag(
                         "Tailscale",
                         systemImage: "network",

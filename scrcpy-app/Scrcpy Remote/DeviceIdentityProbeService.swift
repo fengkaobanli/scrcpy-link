@@ -179,43 +179,60 @@ final class DeviceIdentityProbeService: @unchecked Sendable {
         // Check if this session is already actively connected so we reuse its live ADB transport
         // without running a redundant `adb connect` that might disturb an active Scrcpy stream.
         let activeConnection = activeADBConnectionSerial(for: sessionId)
+        let hasExplicitOverride = (overrideHost != nil || overridePort != nil || overrideUseTailscale != nil)
 
         Task {
             let targetSerial: String
             let shouldConnectFirst: Bool
+            var resolvedRecordHost = cleanHost
+            var resolvedRecordPort = Int(cleanPort)
 
-            if let liveSerial = activeConnection {
+            if let liveSerial = activeConnection, !hasExplicitOverride {
                 targetSerial = liveSerial
                 shouldConnectFirst = false
+            } else if !hasExplicitOverride,
+                      let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(
+                        for: session,
+                        reuseActiveStream: true,
+                        persistSuccess: false
+                      ) {
+                targetSerial = resolved.serial
+                shouldConnectFirst = false
+                resolvedRecordHost = resolved.endpoint.host
+                resolvedRecordPort = resolved.endpoint.port
             } else if useTailscale {
                 guard TailscaleManager.shared.isConfigurationValid() else {
                     self.endProbe(sessionId: sessionId)
                     await MainActor.run { completion(.failure(.tailscaleNotConfigured)) }
                     return
                 }
-                let probeSession = ScrcpySessionModel(host: rawHost, port: cleanPort, sessionName: session.sessionName)
-                probeSession.id = session.id
-                probeSession.useTailscale = true
-                guard let info = await SessionNetworking.shared.getConnectionInfo(for: probeSession) else {
+                guard let portNum = DeviceEndpointAddress.parseValidPort(cleanPort),
+                      let info = await SessionNetworking.shared.getTailscaleConnectionInfo(
+                        sessionId: session.id,
+                        remoteHost: cleanHost,
+                        remotePort: portNum
+                      ) else {
                     self.endProbe(sessionId: sessionId)
                     await MainActor.run { completion(.failure(.tailscaleTunnelFailed)) }
                     return
                 }
-                targetSerial = "\(info.host):\(info.port)"
+                targetSerial = DeviceEndpointAddress.formatSerial(host: info.host, port: info.port)
                 shouldConnectFirst = true
             } else {
-                targetSerial = "\(cleanHost):\(cleanPort)"
+                targetSerial = DeviceEndpointAddress.formatSerial(host: cleanHost, port: cleanPort)
                 shouldConnectFirst = true
             }
 
+            let finalHost = resolvedRecordHost
+            let finalPort = resolvedRecordPort
             self.probeQueue.async { [weak self] in
                 guard let self = self else { return }
                 defer { self.endProbe(sessionId: sessionId) }
 
                 let outcome = self.runADBProbe(serial: targetSerial, connectFirst: shouldConnectFirst)
                 if case .success(let identity) = outcome, !identity.isEmpty {
-                    if let portInt = Int(cleanPort) {
-                        ADBDiscoveryService.shared.recordDiscoveredIdentity(identity, forHost: cleanHost, port: portInt)
+                    if let portInt = finalPort {
+                        ADBDiscoveryService.shared.recordDiscoveredIdentity(identity, forHost: finalHost, port: portInt)
                     }
                     if persistToStore {
                         SessionManager.shared.updateDeviceIdentity(for: sessionId, identity: identity)
@@ -264,7 +281,7 @@ final class DeviceIdentityProbeService: @unchecked Sendable {
               let port = manager.actualPort, !port.isEmpty else {
             return nil
         }
-        return "\(host):\(port)"
+        return DeviceEndpointAddress.formatSerial(host: host, port: port)
     }
 
     private enum ADBExecOutcome {
