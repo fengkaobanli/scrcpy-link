@@ -21,6 +21,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import SwiftUI
 import Testing
 import UIKit
 @testable import Scrcpy_Remote
@@ -2352,5 +2353,97 @@ struct NativeMultiWindowVirtualAppTests {
             isPad: false
         )
         #expect(alreadyAligned == nil)
+    }
+
+    // MARK: - Unlock Mini-Window Touch Isolation & Non-Draggable Modal Presentation Tests
+
+    @Test @MainActor func nativeDisplayView_blocksExternalPanAndSwipeGesturesWhilePreservingTrackpadScroll() {
+        let ancestorContainer = UIView(frame: CGRect(x: 0, y: 0, width: 440, height: 760))
+        let displayView = NativeVirtualAppDisplayUIView(frame: CGRect(x: 20, y: 80, width: 260, height: 560))
+        ancestorContainer.addSubview(displayView)
+
+        #expect(displayView.isUserInteractionEnabled == true)
+        #expect(displayView.isMultipleTouchEnabled == true)
+
+        // 1. Own indirect trackpad/mouse scroll-wheel pan gesture remains allowed and never steals finger touches
+        let ownTrackpadScroll = displayView.trackpadScrollGesture
+        #expect(ownTrackpadScroll != nil)
+        if let ownTrackpadScroll {
+            #expect(ownTrackpadScroll.maximumNumberOfTouches == 0)
+            #expect(ownTrackpadScroll.cancelsTouchesInView == false)
+            #expect(displayView.gestureRecognizerShouldBegin(ownTrackpadScroll) == true)
+            #expect(NativeVirtualAppDisplayUIView.shouldBlockExternalGestureRecognizer(ownTrackpadScroll, for: displayView) == false)
+        }
+
+        // 2. External ancestor pan / screen-edge pan / swipe gestures (e.g. sheet dismiss, ScrollView, nav pop) MUST be blocked
+        let sheetLikePan = UIPanGestureRecognizer()
+        ancestorContainer.addGestureRecognizer(sheetLikePan)
+        #expect(NativeVirtualAppDisplayUIView.shouldBlockExternalGestureRecognizer(sheetLikePan, for: displayView) == true)
+        #expect(displayView.gestureRecognizerShouldBegin(sheetLikePan) == false)
+
+        let edgePan = UIScreenEdgePanGestureRecognizer()
+        ancestorContainer.addGestureRecognizer(edgePan)
+        #expect(NativeVirtualAppDisplayUIView.shouldBlockExternalGestureRecognizer(edgePan, for: displayView) == true)
+        #expect(displayView.gestureRecognizerShouldBegin(edgePan) == false)
+
+        let ancestorSwipe = UISwipeGestureRecognizer()
+        ancestorContainer.addGestureRecognizer(ancestorSwipe)
+        #expect(NativeVirtualAppDisplayUIView.shouldBlockExternalGestureRecognizer(ancestorSwipe, for: displayView) == true)
+        #expect(displayView.gestureRecognizerShouldBegin(ancestorSwipe) == false)
+
+        let unattachedPan = UIPanGestureRecognizer()
+        #expect(displayView.gestureRecognizerShouldBegin(unattachedPan) == false)
+
+        // 3. Non-pan/swipe external gestures are not falsely classified as drag-stealing gestures
+        let ancestorTap = UITapGestureRecognizer()
+        ancestorContainer.addGestureRecognizer(ancestorTap)
+        #expect(NativeVirtualAppDisplayUIView.shouldBlockExternalGestureRecognizer(ancestorTap, for: displayView) == false)
+    }
+
+    @Test @MainActor func deviceUnlockModalPolicy_configuresNonDraggableOverFullScreenWithoutSheetController() {
+        let content = DeviceUnlockModalOverlayContainerView(
+            serial: "192.0.2.55:5555",
+            deviceDisplayName: "Android Phone",
+            targetAppTitle: "WeChat",
+            onUnlocked: {},
+            onSkipAndProceed: {},
+            onCancel: {}
+        )
+        let hostingController = UIHostingController(rootView: content)
+        DeviceUnlockModalPresentationPolicy.configureNonDraggableModalController(hostingController)
+
+        // Must completely bypass UISheetPresentationController so iPadOS never drags/rubber-bands the modal card
+        #expect(hostingController.modalPresentationStyle == .overFullScreen)
+        #expect(hostingController.modalTransitionStyle == .crossDissolve)
+        #expect(hostingController.isModalInPresentation == true)
+        #expect(hostingController.sheetPresentationController == nil)
+        #expect(hostingController.view.backgroundColor == .clear)
+    }
+
+    @Test func unlockMiniWindow_directTouchCoordinateMappingMatchesPortraitPhoneScreen() {
+        let previewBounds = CGRect(x: 0, y: 0, width: 270, height: 585)
+        let phoneResolution = CGSize(width: 1080, height: 2340)
+
+        // Exact center tap
+        let center = IPadWindowViewportCalculator.mapWindowPointToRemoteFrame(
+            point: CGPoint(x: 135, y: 292.5),
+            windowBounds: previewBounds,
+            remoteFrameSize: phoneResolution
+        )
+        #expect(center == CGPoint(x: 540, y: 1170))
+
+        // Bottom-to-top unlock swipe start & end points map cleanly without distortion
+        let swipeStart = IPadWindowViewportCalculator.mapWindowPointToRemoteFrame(
+            point: CGPoint(x: 135, y: 526.5),
+            windowBounds: previewBounds,
+            remoteFrameSize: phoneResolution
+        )
+        let swipeEnd = IPadWindowViewportCalculator.mapWindowPointToRemoteFrame(
+            point: CGPoint(x: 135, y: 117.0),
+            windowBounds: previewBounds,
+            remoteFrameSize: phoneResolution
+        )
+        #expect(swipeStart == CGPoint(x: 540, y: 2106))
+        #expect(swipeEnd == CGPoint(x: 540, y: 468))
     }
 }

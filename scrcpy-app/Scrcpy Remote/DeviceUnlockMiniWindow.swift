@@ -1150,6 +1150,7 @@ public struct DeviceUnlockMiniWindowView: View {
         .overlay(
             RoundedRectangle(cornerRadius: isInlineOverlay ? 24 : 0, style: .continuous)
                 .strokeBorder(Color.white.opacity(isInlineOverlay ? 0.14 : 0), lineWidth: 1)
+                .allowsHitTesting(false)
         )
         .environment(\.colorScheme, .dark)
         .onAppear {
@@ -1236,6 +1237,7 @@ public struct DeviceUnlockMiniWindowView: View {
         ZStack {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Color.black)
+                .allowsHitTesting(false)
 
             NativeMainDisplayUnlockRepresentable(session: unlockSession)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -1251,6 +1253,7 @@ public struct DeviceUnlockMiniWindowView: View {
                 }
                 .padding(16)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .allowsHitTesting(false)
 
             case .failed(let msg):
                 VStack(spacing: 10) {
@@ -1287,13 +1290,15 @@ public struct DeviceUnlockMiniWindowView: View {
                         .padding(.top, 10)
                     Spacer()
                 }
+                .allowsHitTesting(false)
             }
         }
         .aspectRatio(aspectRatio, contentMode: .fit)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, minHeight: 100, maxHeight: .infinity)
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                .allowsHitTesting(false)
         )
     }
 
@@ -1463,6 +1468,286 @@ public struct DeviceUnlockMiniWindowView: View {
             onSkipAndProceed()
         case .cancel:
             onCancel()
+        }
+    }
+}
+
+// MARK: - 5. Non-Draggable Centered Modal Presentation (Detached from UISheetPresentationController)
+
+/// Policy & UIKit configuration guaranteeing that the unlock mini-window NEVER runs inside a
+/// `UISheetPresentationController` (whose internal `_UISheetInteraction` pan gesture causes the
+/// floating card on iPadOS/iOS to rubber-band/drag with the finger and cancel touches on the
+/// mirrored Android screen, even when `.interactiveDismissDisabled(true)` is set).
+@MainActor
+public enum DeviceUnlockModalPresentationPolicy {
+    public static func configureNonDraggableModalController(_ controller: UIViewController) {
+        controller.modalPresentationStyle = .overFullScreen
+        controller.modalTransitionStyle = .crossDissolve
+        controller.isModalInPresentation = true
+        controller.view.backgroundColor = .clear
+    }
+}
+
+/// Fixed centered modal card over a dimmed backdrop with zero pan/drag gestures so direct touch
+/// swipes, pattern unlocks, and taps reach `NativeVirtualAppDisplayUIView` without moving the card.
+public struct DeviceUnlockModalOverlayContainerView: View {
+    public let serial: String
+    public let deviceDisplayName: String
+    public let targetAppTitle: String
+    public let onUnlocked: () -> Void
+    public let onSkipAndProceed: () -> Void
+    public let onCancel: () -> Void
+
+    public init(
+        serial: String,
+        deviceDisplayName: String,
+        targetAppTitle: String,
+        onUnlocked: @escaping () -> Void,
+        onSkipAndProceed: @escaping () -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.serial = serial
+        self.deviceDisplayName = deviceDisplayName
+        self.targetAppTitle = targetAppTitle
+        self.onUnlocked = onUnlocked
+        self.onSkipAndProceed = onSkipAndProceed
+        self.onCancel = onCancel
+    }
+
+    public var body: some View {
+        ZStack {
+            Color.black.opacity(0.68)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+
+            DeviceUnlockMiniWindowView(
+                serial: serial,
+                deviceDisplayName: deviceDisplayName,
+                targetAppTitle: targetAppTitle,
+                isInlineOverlay: true,
+                onUnlocked: onUnlocked,
+                onSkipAndProceed: onSkipAndProceed,
+                onCancel: onCancel
+            )
+            .padding(16)
+        }
+    }
+}
+
+/// Presents the unlock mini-window in a dedicated `.overFullScreen` `UIHostingController`
+/// directly on top of the active scene's view controller hierarchy, completely bypassing
+/// `UISheetPresentationController` and avoiding conflicts with SwiftUI's `.fullScreenCover`.
+struct NonDraggableUnlockModalPresenter<Content: View>: UIViewControllerRepresentable {
+    let request: DeviceUnlockCoordinator.ActiveUnlockRequest?
+    let onPresentStateChanged: (Bool) -> Void
+    let onDismissCompleted: () -> Void
+    let content: (DeviceUnlockCoordinator.ActiveUnlockRequest) -> Content
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onPresentStateChanged: onPresentStateChanged,
+            onDismissCompleted: onDismissCompleted,
+            content: content
+        )
+    }
+
+    func makeUIViewController(context: Context) -> HostViewController {
+        let host = HostViewController()
+        host.onReadyToSync = { [weak coordinator = context.coordinator] in
+            coordinator?.syncPresentation()
+        }
+        context.coordinator.hostController = host
+        context.coordinator.latestRequest = request
+        return host
+    }
+
+    func updateUIViewController(_ uiViewController: HostViewController, context: Context) {
+        context.coordinator.hostController = uiViewController
+        context.coordinator.onPresentStateChanged = onPresentStateChanged
+        context.coordinator.onDismissCompleted = onDismissCompleted
+        context.coordinator.content = content
+        context.coordinator.latestRequest = request
+        context.coordinator.syncPresentation()
+    }
+
+    static func dismantleUIViewController(_ uiViewController: HostViewController, coordinator: Coordinator) {
+        coordinator.teardownImmediately()
+    }
+
+    final class HostViewController: UIViewController {
+        var onReadyToSync: (() -> Void)?
+
+        override func loadView() {
+            let passthrough = UIView()
+            passthrough.backgroundColor = .clear
+            passthrough.isUserInteractionEnabled = false
+            view = passthrough
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            onReadyToSync?()
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var hostController: HostViewController?
+        var presentedController: UIHostingController<Content>?
+        var presentedRequestID: UUID?
+        var latestRequest: DeviceUnlockCoordinator.ActiveUnlockRequest?
+        var isTransitioning: Bool = false
+        var retryAttempts: Int = 0
+        var onPresentStateChanged: (Bool) -> Void
+        var onDismissCompleted: () -> Void
+        var content: (DeviceUnlockCoordinator.ActiveUnlockRequest) -> Content
+
+        init(
+            onPresentStateChanged: @escaping (Bool) -> Void,
+            onDismissCompleted: @escaping () -> Void,
+            content: @escaping (DeviceUnlockCoordinator.ActiveUnlockRequest) -> Content
+        ) {
+            self.onPresentStateChanged = onPresentStateChanged
+            self.onDismissCompleted = onDismissCompleted
+            self.content = content
+        }
+
+        private func notifyPresentState(_ presented: Bool) {
+            let callback = onPresentStateChanged
+            DispatchQueue.main.async {
+                callback(presented)
+            }
+        }
+
+        private func notifyDismissCompleted() {
+            let callback = onDismissCompleted
+            DispatchQueue.main.async {
+                callback()
+            }
+        }
+
+        private func topPresenter(from host: UIViewController) -> UIViewController? {
+            guard let window = host.viewIfLoaded?.window else { return nil }
+            var current: UIViewController? = window.rootViewController ?? host
+            while let next = current?.presentedViewController {
+                if next === presentedController {
+                    break
+                }
+                if next.isBeingDismissed {
+                    return nil
+                }
+                current = next
+            }
+            if current?.isBeingDismissed == true || current?.isBeingPresented == true {
+                return nil
+            }
+            return current
+        }
+
+        func syncPresentation() {
+            guard !isTransitioning else { return }
+
+            if let req = latestRequest {
+                if let existing = presentedController, existing.presentingViewController != nil {
+                    existing.rootView = content(req)
+                    presentedRequestID = req.id
+                    retryAttempts = 0
+                    return
+                }
+
+                // Clear stale reference if it was dismissed externally
+                if presentedController != nil {
+                    presentedController = nil
+                    presentedRequestID = nil
+                }
+
+                guard let host = hostController,
+                      let presenter = topPresenter(from: host) else {
+                    // Retry briefly if a preceding transition is still settling
+                    if hostController?.viewIfLoaded?.window != nil, retryAttempts < 15 {
+                        retryAttempts += 1
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                            self?.syncPresentation()
+                        }
+                    }
+                    return
+                }
+
+                retryAttempts = 0
+                let modal = UIHostingController(rootView: content(req))
+                DeviceUnlockModalPresentationPolicy.configureNonDraggableModalController(modal)
+                presentedController = modal
+                presentedRequestID = req.id
+                isTransitioning = true
+                notifyPresentState(true)
+
+                DispatchQueue.main.async { [weak self, weak presenter, weak modal] in
+                    guard let self else { return }
+                    guard let presenter, let modal, self.presentedController === modal else {
+                        self.isTransitioning = false
+                        self.syncPresentation()
+                        return
+                    }
+                    guard self.latestRequest != nil else {
+                        self.presentedController = nil
+                        self.presentedRequestID = nil
+                        self.isTransitioning = false
+                        self.notifyPresentState(false)
+                        self.notifyDismissCompleted()
+                        return
+                    }
+                    presenter.present(modal, animated: true) { [weak self] in
+                        guard let self else { return }
+                        self.isTransitioning = false
+                        self.syncPresentation()
+                    }
+                }
+            } else {
+                retryAttempts = 0
+                guard let existing = presentedController else { return }
+                guard existing.presentingViewController != nil else {
+                    presentedController = nil
+                    presentedRequestID = nil
+                    notifyPresentState(false)
+                    notifyDismissCompleted()
+                    return
+                }
+
+                isTransitioning = true
+                DispatchQueue.main.async { [weak self, weak existing] in
+                    guard let self else { return }
+                    guard let existing, existing.presentingViewController != nil else {
+                        self.presentedController = nil
+                        self.presentedRequestID = nil
+                        self.isTransitioning = false
+                        self.notifyPresentState(false)
+                        self.notifyDismissCompleted()
+                        self.syncPresentation()
+                        return
+                    }
+                    existing.dismiss(animated: true) { [weak self] in
+                        guard let self else { return }
+                        self.presentedController = nil
+                        self.presentedRequestID = nil
+                        self.isTransitioning = false
+                        self.notifyPresentState(false)
+                        self.notifyDismissCompleted()
+                        self.syncPresentation()
+                    }
+                }
+            }
+        }
+
+        func teardownImmediately() {
+            latestRequest = nil
+            isTransitioning = false
+            retryAttempts = 0
+            if let existing = presentedController, existing.presentingViewController != nil {
+                existing.dismiss(animated: false)
+            }
+            presentedController = nil
+            presentedRequestID = nil
+            notifyPresentState(false)
         }
     }
 }

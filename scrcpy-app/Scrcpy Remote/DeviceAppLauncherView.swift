@@ -633,40 +633,39 @@ public struct DeviceAppLauncherView: View {
             ActiveVirtualWindowsSheet()
                 .adaptiveIPadSheetSizing()
         }
-        .sheet(item: Binding(
-            get: { unlockCoordinator.activeSheetRequest },
-            set: { newValue in
-                if newValue == nil, let current = unlockCoordinator.activeSheetRequest {
-                    unlockCoordinator.cancelUnlock(forDeviceKey: current.deviceKey)
-                }
-            }
-        ), onDismiss: {
-            isUnlockSheetPresented = false
-            if let deferred = deferredInlinePayloadAfterUnlock {
-                deferredInlinePayloadAfterUnlock = nil
-                inlinePresentedPayload = deferred
-            }
-        }) { req in
-            DeviceUnlockMiniWindowView(
-                serial: req.serial,
-                deviceDisplayName: req.deviceDisplayName,
-                targetAppTitle: req.primaryTargetAppTitle,
-                isInlineOverlay: false,
-                onUnlocked: {
-                    unlockCoordinator.completeUnlock(forDeviceKey: req.deviceKey)
+        .background(
+            NonDraggableUnlockModalPresenter(
+                request: isSwitchMode ? nil : unlockCoordinator.activeSheetRequest,
+                onPresentStateChanged: { presented in
+                    isUnlockSheetPresented = presented
                 },
-                onSkipAndProceed: {
-                    unlockCoordinator.skipAndProceed(forDeviceKey: req.deviceKey)
+                onDismissCompleted: {
+                    isUnlockSheetPresented = false
+                    if let deferred = deferredInlinePayloadAfterUnlock {
+                        deferredInlinePayloadAfterUnlock = nil
+                        inlinePresentedPayload = deferred
+                    }
                 },
-                onCancel: {
-                    unlockCoordinator.cancelUnlock(forDeviceKey: req.deviceKey)
+                content: { req in
+                    DeviceUnlockModalOverlayContainerView(
+                        serial: req.serial,
+                        deviceDisplayName: req.deviceDisplayName,
+                        targetAppTitle: req.primaryTargetAppTitle,
+                        onUnlocked: {
+                            unlockCoordinator.completeUnlock(forDeviceKey: req.deviceKey)
+                        },
+                        onSkipAndProceed: {
+                            unlockCoordinator.skipAndProceed(forDeviceKey: req.deviceKey)
+                        },
+                        onCancel: {
+                            unlockCoordinator.cancelUnlock(forDeviceKey: req.deviceKey)
+                        }
+                    )
                 }
             )
-            .adaptiveIPadSheetSizing()
-            .onAppear {
-                isUnlockSheetPresented = true
-            }
-        }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
         .fullScreenCover(item: $inlinePresentedPayload) { payload in
             NativeVirtualAppWindowView(
                 payload: payload,

@@ -56,6 +56,7 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     private let layerLock = NSLock()
     private var stallStartTime: CFAbsoluteTime = 0
     private var lastRecoveryTime: CFAbsoluteTime = 0
+    public private(set) var trackpadScrollGesture: UIPanGestureRecognizer?
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -74,6 +75,7 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     private func commonInit() {
         backgroundColor = .black
         clipsToBounds = true
+        isUserInteractionEnabled = true
         isMultipleTouchEnabled = true
         layer.addSublayer(displayLayer)
 
@@ -83,6 +85,7 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         scrollPan.maximumNumberOfTouches = 0 // Scroll wheel / indirect trackpad scroll only
         scrollPan.cancelsTouchesInView = false
         addGestureRecognizer(scrollPan)
+        trackpadScrollGesture = scrollPan
 
         if !isForegroundObserverInstalled {
             isForegroundObserverInstalled = true
@@ -93,6 +96,29 @@ public final class NativeVirtualAppDisplayUIView: UIView {
                 object: nil
             )
         }
+    }
+
+    /// Blocks external ancestor pan/swipe gesture recognizers (e.g. UISheetPresentationController
+    /// interactive dismiss pan, UIScrollView pan, or navigation pop gestures) from stealing direct
+    /// touch drags on the mirrored display surface while keeping our own indirect trackpad scroll intact.
+    public static func shouldBlockExternalGestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        for displayView: UIView
+    ) -> Bool {
+        if gestureRecognizer.view === displayView {
+            return false
+        }
+        return gestureRecognizer is UIPanGestureRecognizer || gestureRecognizer is UISwipeGestureRecognizer
+    }
+
+    public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if let trackpadScrollGesture, gestureRecognizer === trackpadScrollGesture {
+            return true
+        }
+        if Self.shouldBlockExternalGestureRecognizer(gestureRecognizer, for: self) {
+            return false
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     public override var canBecomeFirstResponder: Bool {
@@ -253,7 +279,6 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     // MARK: - Multi-Touch Handling
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesBegan(touches, with: event)
         for touch in touches {
             let key = ObjectIdentifier(touch)
             let pid: UInt64
@@ -271,7 +296,6 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesMoved(touches, with: event)
         let now = CACurrentMediaTime()
         for touch in touches {
             let key = ObjectIdentifier(touch)
@@ -286,7 +310,6 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesEnded(touches, with: event)
         for touch in touches {
             let key = ObjectIdentifier(touch)
             guard let pid = touchPointerMap.removeValue(forKey: key) else { continue }
@@ -297,7 +320,6 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesCancelled(touches, with: event)
         for touch in touches {
             let key = ObjectIdentifier(touch)
             guard let pid = touchPointerMap.removeValue(forKey: key) else { continue }
@@ -445,6 +467,16 @@ struct NativeMainDisplayUnlockRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: NativeVirtualAppDisplayUIView, context: Context) {
         uiView.session = session
+        if session.onVideoSampleBuffer == nil {
+            session.onVideoSampleBuffer = { [weak uiView] sampleBuffer, flushFirst in
+                uiView?.enqueueDecodedFrame(sampleBuffer, flushFirst: flushFirst)
+            }
+        }
+        if session.onRequestLayerFlush == nil {
+            session.onRequestLayerFlush = { [weak uiView] in
+                uiView?.flushLayer()
+            }
+        }
     }
 
     static func dismantleUIView(_ uiView: NativeVirtualAppDisplayUIView, coordinator: ()) {

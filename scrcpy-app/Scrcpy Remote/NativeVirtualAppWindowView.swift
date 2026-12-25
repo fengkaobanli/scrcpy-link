@@ -230,27 +230,21 @@ public struct NativeVirtualAppWindowView: View {
 
                 // Inline unlock mini-window fallback (covers iPad drag-out scenes, RemoteAppLauncher drags, and locked reconnects)
                 if let unlockSerial = inlineUnlockSerial {
-                    ZStack {
-                        Color.black.opacity(0.68)
-                            .ignoresSafeArea()
-                        DeviceUnlockMiniWindowView(
-                            serial: unlockSerial,
-                            deviceDisplayName: payload.deviceDisplayName,
-                            targetAppTitle: session.currentAppLabel,
-                            isInlineOverlay: true,
-                            onUnlocked: {
-                                resumeAfterInlineUnlockOverlay()
-                            },
-                            onSkipAndProceed: {
-                                resumeAfterInlineUnlockOverlay()
-                            },
-                            onCancel: {
-                                inlineUnlockSerial = nil
-                                closeThisWindow()
-                            }
-                        )
-                        .padding(16)
-                    }
+                    DeviceUnlockModalOverlayContainerView(
+                        serial: unlockSerial,
+                        deviceDisplayName: payload.deviceDisplayName,
+                        targetAppTitle: session.currentAppLabel,
+                        onUnlocked: {
+                            resumeAfterInlineUnlockOverlay()
+                        },
+                        onSkipAndProceed: {
+                            resumeAfterInlineUnlockOverlay()
+                        },
+                        onCancel: {
+                            inlineUnlockSerial = nil
+                            closeThisWindow()
+                        }
+                    )
                     .transition(.opacity)
                     .zIndex(50)
                 }
