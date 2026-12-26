@@ -711,9 +711,10 @@ public final class AndroidCompanionHubClient: ObservableObject {
         grantNotificationListenerAccessSilently()
     }
 
-    /// Attempts silent ADB grant (`cmd notification allow_listener ...`), prioritizing the unified
-    /// `Scrcpy Cam` component and falling back to legacy standalone companion only if unified v1.1.0+
-    /// is not installed; opens Android notification settings on failure when requested.
+    /// Attempts silent ADB grant (`cmd notification allow_listener ...`), prioritizing the primary
+    /// `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`) component and falling back to legacy
+    /// `com.fengkaobanli.scrcpycam` / `com.scrcpy.remote.companion` if primary v1.2.0+ is absent;
+    /// opens Android notification settings on failure when requested.
     public func grantNotificationListenerAccessSilently(openSettingsOnFailure: Bool = false) {
         let targetSerial = serial
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

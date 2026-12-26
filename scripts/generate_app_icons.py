@@ -821,7 +821,25 @@ def main() -> int:
     # 3. Assemble PNG render jobs
     ios_appicon_dir = repo_root / "scrcpy-app" / "Scrcpy Remote" / "Assets.xcassets" / "AppIcon.appiconset"
     ios_launch_dir = repo_root / "scrcpy-app" / "Scrcpy Remote" / "Assets.xcassets" / "AppLaunchImage.imageset"
+    ios_companion_card_dir = repo_root / "scrcpy-app" / "Scrcpy Remote" / "Assets.xcassets" / "CompanionCardIcon.imageset"
     widget_assets = repo_root / "scrcpy-app" / "ScrcpyLiveActivityWidget" / "Assets.xcassets"
+
+    ios_companion_card_dir.mkdir(parents=True, exist_ok=True)
+    (ios_companion_card_dir / "Contents.json").write_text(
+        json.dumps(
+            {
+                "images": [
+                    {"filename": "CompanionCardIcon@1x.png", "idiom": "universal", "scale": "1x"},
+                    {"filename": "CompanionCardIcon@2x.png", "idiom": "universal", "scale": "2x"},
+                    {"filename": "CompanionCardIcon@3x.png", "idiom": "universal", "scale": "3x"},
+                ],
+                "info": {"author": "xcode", "version": 1},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     ios_ratio = IOS_RADIUS / IOS_CANVAS  # 348 / 1024 = 0.33984375
 
@@ -951,6 +969,49 @@ def main() -> int:
             "height": 372,
             "bgHex": bg_color,
             "alpha": True,
+            "mode": "color",
+            "radiusRatio": ios_ratio,
+            "mask": "none",
+            "maskInset": 0.0,
+            "maskCornerRatio": 0.0,
+            "referencePath": None,
+        },
+        # iOS Settings Companion status card brand icon (30pt base: @1x 30px, @2x 60px, @3x 90px)
+        {
+            "kind": "icon",
+            "path": str(ios_companion_card_dir / "CompanionCardIcon@1x.png"),
+            "width": 30,
+            "height": 30,
+            "bgHex": bg_color,
+            "alpha": False,
+            "mode": "color",
+            "radiusRatio": ios_ratio,
+            "mask": "none",
+            "maskInset": 0.0,
+            "maskCornerRatio": 0.0,
+            "referencePath": None,
+        },
+        {
+            "kind": "icon",
+            "path": str(ios_companion_card_dir / "CompanionCardIcon@2x.png"),
+            "width": 60,
+            "height": 60,
+            "bgHex": bg_color,
+            "alpha": False,
+            "mode": "color",
+            "radiusRatio": ios_ratio,
+            "mask": "none",
+            "maskInset": 0.0,
+            "maskCornerRatio": 0.0,
+            "referencePath": None,
+        },
+        {
+            "kind": "icon",
+            "path": str(ios_companion_card_dir / "CompanionCardIcon@3x.png"),
+            "width": 90,
+            "height": 90,
+            "bgHex": bg_color,
+            "alpha": False,
             "mode": "color",
             "radiusRatio": ios_ratio,
             "mask": "none",

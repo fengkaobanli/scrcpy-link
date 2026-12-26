@@ -48,7 +48,7 @@ public struct DesktopModeGuideSheet: View {
                 bullets: [
                     NSLocalizedString("In Developer Options, enable \"Disable permission monitoring\" (required so ADB can launch windows without SafeActivityOptions denial).", comment: "ColorOS desktop guide step 1"),
                     NSLocalizedString("Enable \"USB debugging (Security settings)\" if shown on your ROM.", comment: "ColorOS desktop guide step 2"),
-                    NSLocalizedString("Allow Scrcpy Cam background activity (disable Battery Auto-Freeze / Background Freeze) so companion sync stays alive.", comment: "ColorOS desktop guide step 3")
+                    NSLocalizedString("Allow Scrcpy Link Companion background activity (disable Battery Auto-Freeze / Background Freeze) so companion sync stays alive.", comment: "ColorOS desktop guide step 3")
                 ]
             ),
             OEMBrandGuide(

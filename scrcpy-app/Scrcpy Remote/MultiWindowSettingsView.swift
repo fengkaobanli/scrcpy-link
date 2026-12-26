@@ -27,6 +27,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
     @State private var ecosystemActionIsError: Bool = false
     @State private var showUninstallLegacyConfirm: Bool = false
     @State private var pendingUninstallSession: ScrcpySessionModel? = nil
+    @State private var pendingUninstallPackages: [String] = []
     @State private var showDesktopModeGuide: Bool = false
 
     private var isEcosystemBusy: Bool {
@@ -276,14 +277,14 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 }
             }
 
-            // MARK: - Unified Android Companion & Remote Cam (Scrcpy Cam v1.1.0+)
+            // MARK: - Unified Android Companion & Remote Cam (Scrcpy Link Companion v1.2.0+)
             Section(
-                header: Text(NSLocalizedString("Scrcpy Cam (Android Companion)", comment: "Unified Scrcpy Cam section header")),
-                footer: Text(NSLocalizedString("Install a single Scrcpy Cam v1.1.0+ APK on Android for both Companion features (app icons, clones, telemetry, notifications) and Remote Camera / Haptics.", comment: "Unified Scrcpy Cam section footer"))
+                header: Text(NSLocalizedString("Scrcpy Link Companion (Android)", comment: "Unified Scrcpy Link Companion section header")),
+                footer: Text(NSLocalizedString("Install Scrcpy Link Companion v1.2.0+ (scrcpy-link-companion-release.apk) on Android for root-free Companion features (app icons, clones, telemetry, notifications) plus optional Root virtual camera & haptics.", comment: "Unified Scrcpy Link Companion section footer"))
             ) {
                 let adbSessions = savedADBSessions
                 if adbSessions.isEmpty {
-                    Text(NSLocalizedString("Save an ADB device first to inspect Scrcpy Cam status.", comment: "No saved ADB device hint"))
+                    Text(NSLocalizedString("Save an ADB device first to inspect Scrcpy Link Companion status.", comment: "No saved ADB device hint"))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
@@ -436,18 +437,24 @@ public struct MultiWindowAndLauncherSettingsView: View {
         } message: {
             Text("Cached Android app icons have been cleared and will reload automatically next time you open an app list.")
         }
-        .alert(NSLocalizedString("Uninstall Legacy Companion?", comment: "Uninstall legacy standalone companion alert title"), isPresented: $showUninstallLegacyConfirm) {
+        .alert(NSLocalizedString("Uninstall Legacy Companion?", comment: "Uninstall legacy companion alert title"), isPresented: $showUninstallLegacyConfirm) {
             Button(NSLocalizedString("Cancel", comment: "Cancel button"), role: .cancel) {
                 pendingUninstallSession = nil
+                pendingUninstallPackages = []
             }
             Button(NSLocalizedString("Uninstall Legacy App", comment: "Confirm uninstall legacy companion"), role: .destructive) {
                 if let session = pendingUninstallSession {
+                    let packages = pendingUninstallPackages
                     pendingUninstallSession = nil
-                    uninstallLegacyCompanion(for: session)
+                    pendingUninstallPackages = []
+                    uninstallLegacyPackages(packages, for: session)
                 }
             }
         } message: {
-            Text(NSLocalizedString("Scrcpy Cam v1.1.0+ already includes the Companion service. Removing the deprecated standalone package (com.scrcpy.remote.companion) prevents duplicate services and notifications.", comment: "Uninstall legacy standalone companion message"))
+            Text(String(
+                format: NSLocalizedString("Scrcpy Link Companion v1.2.0+ already includes both Companion and Remote Camera features. Removing legacy package(s) (%@) prevents scrcpy_companion socket and TCP 19527 port conflicts.", comment: "Uninstall legacy companion packages message"),
+                pendingUninstallPackages.joined(separator: ", ")
+            ))
         }
         .sheet(isPresented: $showDesktopModeGuide) {
             let target = activeCompatibilityTargetSession
@@ -562,23 +569,27 @@ public struct MultiWindowAndLauncherSettingsView: View {
         .padding(.vertical, 2)
     }
 
-    /// Renders each unified Scrcpy Cam control as its own Form row with `.buttonStyle(.borderless)`
+    /// Renders each Scrcpy Link Companion control as its own Form row with `.buttonStyle(.borderless)`
     /// so SwiftUI's `Form` never merges or swallows taps across multiple buttons inside a single cell.
     @ViewBuilder
     private func unifiedScrcpyCamRows(report: AndroidEcosystemStatusReport?, target: ScrcpySessionModel) -> some View {
-        // Row 1: Unified App Header + Version Badge + Refresh Action
+        // Row 1: Unified App Header (v4-B Brand Icon) + Version Badge + Refresh Action
         HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "camera.aperture")
-                .font(.title3.weight(.semibold))
-                .foregroundColor(headerAccentColor(for: report))
-                .frame(width: 28, height: 28)
+            Image("CompanionCardIcon")
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 30, height: 30)
+                .clipShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                )
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Scrcpy Cam")
+                Text(NSLocalizedString("Scrcpy Link Companion", comment: "Android companion app display name"))
                     .font(.subheadline.weight(.semibold))
-                Text(report?.installState == .legacyCompatibilityMode
-                     ? AndroidCompanionProtocol.legacyPackageName
-                     : AndroidCompanionProtocol.unifiedPackageName)
+                Text(report?.activePackageName ?? AndroidCompanionProtocol.unifiedPackageName)
                     .font(.caption2.monospaced())
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -699,7 +710,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 statusText: remoteCamStatusText(for: report),
                 statusColor: report.remoteCamService.isPortReachable
                     ? .green
-                    : (report.app.isInstalled ? .orange : .secondary)
+                    : (report.hasRemoteCamCapableApp ? .orange : .secondary)
             ) {
                 EmptyView()
             }
@@ -709,13 +720,17 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 ecosystemFeedbackBanner(note: note, detail: ecosystemActionDetail, isError: ecosystemActionIsError)
             }
 
-            // Row 6: Optional Legacy Standalone Package Residue Banner
-            if report.hasLegacyStandaloneResidue {
+            // Row 6: Optional Legacy Package Residue Banner (`com.fengkaobanli.scrcpycam` and/or `com.scrcpy.remote.companion`)
+            if report.hasLegacyResidue {
+                let residuePackageNames = report.legacyResiduePackages.map(\.packageName)
                 HStack(alignment: .center, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundColor(.orange)
-                    Text(NSLocalizedString("Deprecated standalone Companion detected. Safe to uninstall to avoid duplicate services or notifications.", comment: "Legacy standalone residue warning"))
+                    Text(String(
+                        format: NSLocalizedString("Legacy package residue detected (%@). Uninstall to avoid scrcpy_companion channel or TCP 19527 port conflicts.", comment: "Legacy companion residue warning with package names"),
+                        residuePackageNames.joined(separator: ", ")
+                    ))
                         .font(.caption2)
                         .foregroundColor(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -723,6 +738,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     Button {
                         ScrcpyHaptics.lightImpact()
                         pendingUninstallSession = target
+                        pendingUninstallPackages = residuePackageNames
                         showUninstallLegacyConfirm = true
                     } label: {
                         HStack(spacing: 4) {
@@ -732,7 +748,9 @@ public struct MultiWindowAndLauncherSettingsView: View {
                                 Text(NSLocalizedString("Uninstalling...", comment: "Uninstalling legacy companion state"))
                                     .font(.caption2.weight(.semibold))
                             } else {
-                                Text(NSLocalizedString("Uninstall", comment: "Uninstall legacy standalone companion button"))
+                                Text(residuePackageNames.count > 1
+                                     ? NSLocalizedString("Uninstall All", comment: "Uninstall all legacy companion packages button")
+                                     : NSLocalizedString("Uninstall", comment: "Uninstall legacy companion button"))
                                     .font(.caption2.weight(.semibold))
                             }
                         }
@@ -749,7 +767,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 .background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         } else {
-            Text(NSLocalizedString("Tap Refresh to check Scrcpy Cam v1.1.0+ version, Companion v3, Notification Access, and TCP 19527 status.", comment: "Prompt before first unified status check"))
+            Text(NSLocalizedString("Tap Refresh to check Scrcpy Link Companion v1.2.0+ version, Companion v3, Notification Access, and TCP 19527 status.", comment: "Prompt before first unified status check"))
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -785,18 +803,6 @@ public struct MultiWindowAndLauncherSettingsView: View {
         .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    private func headerAccentColor(for report: AndroidEcosystemStatusReport?) -> Color {
-        guard let report else { return .accentColor }
-        switch report.installState {
-        case .unifiedReady:
-            return .green
-        case .unifiedNeedsUpgrade, .legacyCompatibilityMode:
-            return .orange
-        case .notInstalled:
-            return .secondary
-        }
-    }
-
     private func unifiedVersionBadge(for report: AndroidEcosystemStatusReport) -> some View {
         let (label, color): (String, Color) = {
             switch report.installState {
@@ -804,8 +810,13 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 let ver = report.app.versionName.isEmpty ? AndroidCompanionProtocol.unifiedExpectedVersionName : report.app.versionName
                 return ("v\(ver) (\(report.app.versionCode)) · \(NSLocalizedString("Unified", comment: "Unified companion+cam badge"))", .green)
             case .unifiedNeedsUpgrade:
-                let ver = report.app.versionName.isEmpty ? "1.0.0" : report.app.versionName
-                return ("v\(ver) · \(NSLocalizedString("Upgrade Required", comment: "Scrcpy Cam needs upgrade badge"))", .orange)
+                let ver = !report.app.versionName.isEmpty
+                    ? report.app.versionName
+                    : (report.legacyCamApp.versionName.isEmpty ? "1.0.0" : report.legacyCamApp.versionName)
+                return ("v\(ver) · \(NSLocalizedString("Upgrade Required", comment: "Companion needs upgrade badge"))", .orange)
+            case .legacyCamCompatibilityMode:
+                let ver = report.legacyCamApp.versionName.isEmpty ? AndroidCompanionProtocol.legacyCamExpectedVersionName : report.legacyCamApp.versionName
+                return ("v\(ver) · \(NSLocalizedString("Legacy Compat", comment: "Legacy compatibility badge"))", .orange)
             case .legacyCompatibilityMode:
                 return (NSLocalizedString("Legacy Compat", comment: "Legacy standalone companion compatibility badge"), .orange)
             case .notInstalled:
@@ -826,11 +837,13 @@ public struct MultiWindowAndLauncherSettingsView: View {
         case .unifiedReady:
             return nil
         case .unifiedNeedsUpgrade:
-            return NSLocalizedString("Current Scrcpy Cam is outdated. Upgrade to v1.1.0+ (unified) to enable the built-in Companion service.", comment: "Unified upgrade required guidance")
+            return NSLocalizedString("Current Scrcpy Link Companion is outdated. Upgrade to v1.2.0+ (scrcpy-link-companion-release.apk) to enable the latest Companion service.", comment: "Unified upgrade required guidance")
+        case .legacyCamCompatibilityMode:
+            return NSLocalizedString("Running in compatibility mode with legacy Scrcpy Cam (com.fengkaobanli.scrcpycam). You can upgrade anytime to Scrcpy Link Companion (scrcpy-link-companion-release.apk).", comment: "Legacy Scrcpy Cam compatibility mode guidance")
         case .legacyCompatibilityMode:
-            return NSLocalizedString("Running in compatibility mode with the deprecated standalone Companion. Upgrade to the single Scrcpy Cam v1.1.0+ APK.", comment: "Legacy compatibility mode guidance")
+            return NSLocalizedString("Running in compatibility mode with the deprecated standalone Companion. You can upgrade anytime to Scrcpy Link Companion (scrcpy-link-companion-release.apk).", comment: "Legacy standalone compatibility mode guidance")
         case .notInstalled:
-            return NSLocalizedString("Install the single Scrcpy Cam v1.1.0+ APK on your Android device to enable Companion & Remote Camera.", comment: "Install unified Scrcpy Cam guidance")
+            return NSLocalizedString("Install Scrcpy Link Companion v1.2.0+ (scrcpy-link-companion-release.apk) on your Android device to enable Companion & Remote Camera.", comment: "Install unified companion guidance")
         }
     }
 
@@ -862,7 +875,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
         if report.remoteCamService.isPortReachable {
             return NSLocalizedString("Port 19527 Active", comment: "Cam port active")
         }
-        if report.app.isInstalled {
+        if report.hasRemoteCamCapableApp {
             return NSLocalizedString("Standby", comment: "Remote cam standby")
         }
         return NSLocalizedString("Not Installed", comment: "Not installed")
@@ -926,7 +939,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
         ecosystemActionNote = nil
         ecosystemActionDetail = nil
         ecosystemActionIsError = false
-        let allowLegacyFallback = !report.isUnifiedApp
+        let allowLegacyFallback = !(report.isUnifiedApp || report.installState == .legacyCamCompatibilityMode)
         Task {
             let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
             let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
@@ -1017,7 +1030,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
         }
     }
 
-    private func uninstallLegacyCompanion(for session: ScrcpySessionModel) {
+    private func uninstallLegacyPackages(_ packages: [String], for session: ScrcpySessionModel) {
         isUninstallingLegacy = true
         ecosystemActionNote = nil
         ecosystemActionDetail = nil
@@ -1037,16 +1050,33 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     return
                 }
                 let listenPort = Int(adb.listenPort)
-                let result = AndroidCompanionBridge.shared.uninstallLegacyStandaloneCompanion(serial: serial, listenPort: listenPort)
+                let result = AndroidCompanionBridge.shared.uninstallLegacyPackages(
+                    packages,
+                    serial: serial,
+                    listenPort: listenPort
+                )
                 let updatedReport = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
                 DispatchQueue.main.async {
                     isUninstallingLegacy = false
                     ecosystemReport = updatedReport
-                    ecosystemActionIsError = !result.success
-                    ecosystemActionNote = result.success
-                        ? NSLocalizedString("Deprecated standalone Companion removed.", comment: "Legacy companion uninstalled")
-                        : NSLocalizedString("Uninstall failed. You can remove it manually on Android.", comment: "Legacy companion uninstall failed")
-                    ecosystemActionDetail = (!result.success && !result.output.isEmpty) ? result.output : nil
+                    ecosystemActionIsError = !result.succeeded
+                    if result.succeeded {
+                        ecosystemActionNote = String(
+                            format: NSLocalizedString("Removed legacy package(s): %@.", comment: "Legacy companion packages removed"),
+                            result.removedPackages.joined(separator: ", ")
+                        )
+                        ecosystemActionDetail = nil
+                    } else if !result.removedPackages.isEmpty {
+                        ecosystemActionNote = String(
+                            format: NSLocalizedString("Partially removed (%@). Failed to uninstall: %@.", comment: "Partial legacy uninstall"),
+                            result.removedPackages.joined(separator: ", "),
+                            result.failedPackages.joined(separator: ", ")
+                        )
+                        ecosystemActionDetail = result.output.isEmpty ? nil : result.output
+                    } else {
+                        ecosystemActionNote = NSLocalizedString("Uninstall failed. You can remove the legacy package(s) manually on Android.", comment: "Legacy companion uninstall failed")
+                        ecosystemActionDetail = result.output.isEmpty ? nil : result.output
+                    }
                 }
             }
         }

@@ -67,8 +67,11 @@
 - **多 IP 单卡合并与并发探活优选**：将同一台 Android 手机的**家庭 Wi-Fi、公司 Wi-Fi 与 Tailscale 异地组网 IP** 自动合并至同一张设备卡片；**同 IP 随机轮换的无线调试端口自动折叠刷新**，告别主页堆满失效条目。点击连接时自动并发探活可用端点，全部超时时也可手动点选指定地址重试。
 - **开应用前自动锁屏检测 + 解锁小窗**：启动 App 前自动探测手机锁屏状态；若处于锁屏，先弹出**不抢触控手势**的独立解锁小窗（提供一键唤醒 / 上滑快捷按钮，并内置应对 `FLAG_SECURE` 黑屏密码界面的盲输 PIN/密码兜底，发送后立即清空永不留存），解锁成功自动关窗并无缝续开目标应用。
 
-### ③ 免 Root 二合一伴生协同（`Scrcpy Cam v1.1.0`）与日常打磨
-- **单包二合一，免 Root 立享协同**：Android 端将伴生服务与远程虚拟相机/震动接收**合二为一**（包名 `com.fengkaobanli.scrcpycam`，当前 `v1.1.0` / `versionCode 2`），iOS 端状态监测同步合一。普通用户**无需 Root** 安装开启伴生服务，即可同步应用图标与分身信息、开启跨品牌**实时通知同步与媒体播放控制**。
+### ③ 免 Root 伴生端（`Scrcpy Link 伴生 v1.2.0`）与日常打磨
+- **底部双 Tab 架构，免 Root 开箱零打扰**：Android 伴生端正式升级更名为 **`Scrcpy Link 伴生`**（英文 `Scrcpy Link Companion`，新包名 `com.fengkaobanli.scrcpylink`，当前 `v1.2.0` / `versionCode 3`）：
+  - **基础伴生页（默认首页 · 100% 免 Root）**：冷启动零 Root 探测、零弹窗，提供一键启停伴生服务（含 iOS 实时连接数）、4 项免 Root 环境自检（通知权限 / 通知使用权 / 电池优化白名单 / 无线调试状态），免 Root 即可同步高清应用图标与分身标签、开启跨品牌**实时通知同步与媒体播放控制**；
+  - **Root 增强页（按需探测）**：仅在切入本页时按需检测 Root / ReCam / LSPosed，集中管理远程虚拟相机与震动同步。
+  - **iOS 端三代包名平滑兼容**：自动优先识别 `com.fengkaobanli.scrcpylink`，向下兼容旧包 `com.fengkaobanli.scrcpycam` 与 `com.scrcpy.remote.companion`，装新包后自动检测旧包残留并提供一键卸载以防通道/端口冲突。
 - **把日常交互打磨到极致**：
   - 经典 Android **三大金刚键**（返回 / 主页 / 多任务）；
   - **边缘防误触手势开关**，化解 iPad / iPhone 侧滑返回冲突；
@@ -95,7 +98,7 @@
 | 平台 | Release 资产名 | 标识与版本 | 说明 |
 | --- | --- | --- | --- |
 | **iOS / iPadOS** | `Scrcpy-Remote-Cam-SideStore.ipa` | `com.mobile.scrcpy-ios.remotecam` · `scrcpy2cam://` | 无签名 SideStore / AltStore 友好包（已剥离 Extension，不占额外 App ID；独立 Bundle ID 可与原版并存） |
-| **Android** | `scrcpy-cam-release.apk` / `scrcpy-cam-debug.apk` | `com.fengkaobanli.scrcpycam` · `v1.1.0` | **二合一伴生端**：普通安装即可免 Root 使用图标/通知/媒体同步；Root 后在 LSPosed 启用模块即解锁虚拟相机 |
+| **Android** | `scrcpy-link-companion-release.apk` / `scrcpy-link-companion-debug.apk` | `com.fengkaobanli.scrcpylink` · `v1.2.0` | **Scrcpy Link 伴生（双 Tab）**：默认免 Root 基础伴生页（图标/通知/媒体同步）；切至 Root 增强页按需解锁系统级 ReCam / LSPosed 虚拟相机与震动同步 |
 
 ### 第一步：免 Root 基础投屏与 iPad 多窗口（约 1 分钟）
 1. 通过 SideStore / AltStore 等自签工具在 iPhone 或 iPad 安装 `Scrcpy-Remote-Cam-SideStore.ipa`。
@@ -103,12 +106,14 @@
 3. 在 iOS 端点击 **扫码配对**，用 Android 的 **「使用二维码配对设备」** 扫描屏幕二维码（或切换到 6 位配对码）；配对成功后设备自动出现在主页，点击即可投屏，或打开应用列表直接启动应用（iPadOS 支持**长按应用图标拖出多窗口**）。
 
 ### 第二步：免 Root 伴生服务（应用图标 + 通知同步与媒体控制）
-1. 在 Android 安装 `scrcpy-cam-release.apk` 并打开 **Scrcpy Cam**，按提示授予通知读取等所需权限后开启伴生服务（**全程无需 Root**）。
-2. iOS 端自动同步合一状态监测：即可实时拉取高清应用图标、识别双开分身，并在 iOS 端接收 Android 实时通知与遥控媒体播放。
+1. 在 Android 安装 `scrcpy-link-companion-release.apk` 并打开 **Scrcpy Link 伴生**，默认进入「**基础伴生**」页（100% 免 Root，零 Root 弹窗），按页面自检清单授予通知权限/通知使用权后开启伴生服务。
+2. iOS 端自动同步状态监测（如检测到旧版 `com.fengkaobanli.scrcpycam` 或独立伴生残留，可在设置页一键卸载）：即可实时拉取高清应用图标、识别双开分身，并在 iOS 端接收 Android 实时通知与遥控媒体播放。
 
-### 第三步（进阶可选）：Root + LSPosed 远程虚拟摄像头推流
-1. 在已 Root 的 Android 设备安装 `scrcpy-cam-release.apk`，前往 **LSPosed** 启用 `Scrcpy Cam` 模块，勾选 `Scrcpy Cam` 本身及需要调用虚拟相机的目标应用（如微信、支付宝等），强制停止并重启目标应用。
-2. 在 **Scrcpy Cam** 内启动接收服务（默认端口 `19527`，支持局域网与 Tailscale）。
+### 第三步（进阶可选）：Root / LSPosed 远程虚拟摄像头推流与震动同步
+1. 在已 Root 的 Android 设备打开 **Scrcpy Link 伴生** 并切换至「**Root 增强**」页：
+   - **推荐系统级 ReCam（Root）**：无需配置 LSPosed 作用域，直接启动接收服务并授权 Root 即可全局生效并支持震动同步；
+   - **或 LSPosed 模式**：前往 **LSPosed** 启用 `Scrcpy Link 伴生` 模块，勾选 `Scrcpy Link 伴生` 本身及需要调用虚拟相机的目标应用（如微信、支付宝等），强制停止并重启目标应用。
+2. 在「**Root 增强**」页启动接收服务（默认端口 `19527`，支持局域网与 Tailscale）。
 3. 在 iOS 端开启远程摄像头推流并指向 Android 的 `IP:19527`（开启 SCMC 自动跟随后，目标应用打开相机即自动推流，关闭即恢复实体摄像头）。
 
 ---

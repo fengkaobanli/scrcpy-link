@@ -6,35 +6,46 @@
 //  notification-listener authorization, and lock-free `localabstract:scrcpy_companion`
 //  communication.
 //
-//  Unified Android contract (`Scrcpy Cam`, `com.fengkaobanli.scrcpycam` v1.1.0+ / versionCode >= 2):
-//  - CompanionService:              com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService
-//  - CompanionNotificationListener: com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener
-//  - CompanionLaunchActivity:       com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity
+//  Unified Android contract (`Scrcpy Link Companion`, `com.fengkaobanli.scrcpylink` v1.2.0+ / versionCode >= 3):
+//  - CompanionService:              com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService
+//  - CompanionNotificationListener: com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener
+//  - CompanionLaunchActivity:       com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity
 //  - Companion socket:              localabstract:scrcpy_companion (PROTOCOL_VERSION = 3)
 //  - Remote camera & haptics:       TCP 19527 (SCAM / SCMC)
 //
-//  Backward compatibility:
-//  - If the unified `com.fengkaobanli.scrcpycam` (versionCode >= 2) is installed, all service
-//    launch and notification-listener grant paths target it exclusively.
-//  - If only the deprecated standalone `com.scrcpy.remote.companion` is present, legacy
-//    compatibility mode keeps existing companion features working without crashing.
+//  3-generation backward compatibility:
+//  1. Primary:    `com.fengkaobanli.scrcpylink` (v1.2.0+ / versionCode >= 3, Scrcpy Link Companion)
+//  2. Legacy Cam: `com.fengkaobanli.scrcpycam` (v1.1.0+ / versionCode >= 2, legacy unified Scrcpy Cam)
+//  3. Legacy App: `com.scrcpy.remote.companion` (deprecated standalone Companion APK)
+//  When the primary package is installed alongside one or both legacy packages, the UI highlights
+//  the potential `scrcpy_companion` / TCP 19527 conflict and offers confirmed one-tap cleanup.
 //
 
 import Foundation
 import UIKit
 
 public enum AndroidCompanionProtocol {
-    // MARK: - Unified Scrcpy Cam (Primary)
-    public static let unifiedPackageName = "com.fengkaobanli.scrcpycam"
+    // MARK: - Generation 1 (Primary): Scrcpy Link Companion (`com.fengkaobanli.scrcpylink` v1.2.0+)
+    public static let unifiedPackageName = "com.fengkaobanli.scrcpylink"
     public static let camPackageName = unifiedPackageName
-    public static let unifiedExpectedVersionCode = 2
-    public static let unifiedExpectedVersionName = "1.1.0"
-    public static let unifiedServiceComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService"
-    public static let unifiedStartAction = "com.fengkaobanli.scrcpycam.action.COMPANION_START"
-    public static let unifiedNotificationListenerComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
-    public static let unifiedLaunchActivityComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity"
+    public static let unifiedExpectedVersionCode = 3
+    public static let unifiedExpectedVersionName = "1.2.0"
+    public static let unifiedServiceComponent = "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService"
+    public static let unifiedStartAction = "com.fengkaobanli.scrcpylink.action.COMPANION_START"
+    public static let unifiedStopAction = "com.fengkaobanli.scrcpylink.action.COMPANION_STOP"
+    public static let unifiedNotificationListenerComponent = "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener"
+    public static let unifiedLaunchActivityComponent = "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity"
 
-    // MARK: - Deprecated Standalone Companion (Backward Compatibility Fallback)
+    // MARK: - Generation 2 (Compat Fallback): Legacy Unified Scrcpy Cam (`com.fengkaobanli.scrcpycam` v1.1.0+)
+    public static let legacyCamPackageName = "com.fengkaobanli.scrcpycam"
+    public static let legacyCamExpectedVersionCode = 2
+    public static let legacyCamExpectedVersionName = "1.1.0"
+    public static let legacyCamServiceComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService"
+    public static let legacyCamStartAction = "com.fengkaobanli.scrcpycam.action.COMPANION_START"
+    public static let legacyCamNotificationListenerComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
+    public static let legacyCamLaunchActivityComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity"
+
+    // MARK: - Generation 3 (Compat Fallback): Deprecated Standalone Companion (`com.scrcpy.remote.companion`)
     public static let legacyPackageName = "com.scrcpy.remote.companion"
     public static let legacyExpectedVersionCode = 3
     public static let legacyExpectedVersionName = "1.2.0"
@@ -57,16 +68,29 @@ public enum AndroidCompanionProtocol {
     public static let remoteTmpApkPath = "/data/local/tmp/scrcpy-companion.apk"
 
     public enum CompanionLaunchTarget: Equatable {
+        /// Primary `com.fengkaobanli.scrcpylink` (v1.2.0+, versionCode >= 3)
         case unified
+        /// Legacy unified `com.fengkaobanli.scrcpycam` (v1.1.0+, versionCode >= 2)
+        case legacyCam
+        /// Deprecated standalone `com.scrcpy.remote.companion`
         case legacy
         case none
     }
 
-    /// Selects the active companion host package on the Android device.
-    /// Unified `com.fengkaobanli.scrcpycam` (versionCode >= 2) always takes priority.
-    public static func resolvePreferredTarget(unifiedVersionCode: Int, legacyVersionCode: Int) -> CompanionLaunchTarget {
+    /// Selects the active companion host package on the Android device in strict 3-generation priority:
+    /// 1. `com.fengkaobanli.scrcpylink` (versionCode >= 3)
+    /// 2. `com.fengkaobanli.scrcpycam` (versionCode >= 2)
+    /// 3. `com.scrcpy.remote.companion` (versionCode > 0)
+    public static func resolvePreferredTarget(
+        unifiedVersionCode: Int,
+        legacyCamVersionCode: Int = 0,
+        legacyVersionCode: Int
+    ) -> CompanionLaunchTarget {
         if unifiedVersionCode >= unifiedExpectedVersionCode {
             return .unified
+        }
+        if legacyCamVersionCode >= legacyCamExpectedVersionCode {
+            return .legacyCam
         }
         if legacyVersionCode > 0 {
             return .legacy
@@ -74,10 +98,23 @@ public enum AndroidCompanionProtocol {
         return .none
     }
 
+    public static func packageName(for target: CompanionLaunchTarget) -> String {
+        switch target {
+        case .unified, .none:
+            return unifiedPackageName
+        case .legacyCam:
+            return legacyCamPackageName
+        case .legacy:
+            return legacyPackageName
+        }
+    }
+
     public static func serviceComponent(for target: CompanionLaunchTarget) -> String {
         switch target {
         case .unified, .none:
             return unifiedServiceComponent
+        case .legacyCam:
+            return legacyCamServiceComponent
         case .legacy:
             return legacyServiceComponent
         }
@@ -87,6 +124,8 @@ public enum AndroidCompanionProtocol {
         switch target {
         case .unified, .none:
             return unifiedLaunchActivityComponent
+        case .legacyCam:
+            return legacyCamLaunchActivityComponent
         case .legacy:
             return legacyLaunchActivityComponent
         }
@@ -96,6 +135,8 @@ public enum AndroidCompanionProtocol {
         switch target {
         case .unified, .none:
             return unifiedNotificationListenerComponent
+        case .legacyCam:
+            return legacyCamNotificationListenerComponent
         case .legacy:
             return legacyNotificationListenerComponent
         }
@@ -106,6 +147,8 @@ public enum AndroidCompanionProtocol {
         switch target {
         case .unified, .none:
             return "am start-foreground-service --user 0 -a \(unifiedStartAction) -n \(component) 2>&1"
+        case .legacyCam:
+            return "am start-foreground-service --user 0 -a \(legacyCamStartAction) -n \(component) 2>&1"
         case .legacy:
             return "am start-foreground-service --user 0 -n \(component) 2>&1"
         }
@@ -116,6 +159,8 @@ public enum AndroidCompanionProtocol {
         switch target {
         case .unified, .none:
             return "am startservice --user 0 -a \(unifiedStartAction) -n \(component) 2>&1"
+        case .legacyCam:
+            return "am startservice --user 0 -a \(legacyCamStartAction) -n \(component) 2>&1"
         case .legacy:
             return "am startservice --user 0 -n \(component) 2>&1"
         }
@@ -136,12 +181,20 @@ public enum AndroidCompanionProtocol {
         return "cmd notification allow_listener \(component) 2>&1"
     }
 
+    public static func buildUninstallPackageCommand(_ packageName: String) -> String {
+        "pm uninstall \(packageName) 2>&1"
+    }
+
+    public static func buildStopPackageCommand(_ packageName: String) -> String {
+        "am force-stop \(packageName) 2>&1"
+    }
+
     public static func buildUninstallLegacyCompanionCommand() -> String {
-        "pm uninstall \(legacyPackageName) 2>&1"
+        buildUninstallPackageCommand(legacyPackageName)
     }
 
     public static func buildStopLegacyCompanionCommand() -> String {
-        "am force-stop \(legacyPackageName) 2>&1"
+        buildStopPackageCommand(legacyPackageName)
     }
 
     /// Detects shell/AMS failure outputs even when `am` exits with status code 0.
@@ -181,7 +234,7 @@ public enum AndroidCompanionProtocol {
             || lower.contains("time limit already exhausted") {
             return (
                 NSLocalizedString(
-                    "Android background restriction blocked auto-start. Open Scrcpy Cam once on your phone and tap Start Companion (or allow background activity).",
+                    "Android background restriction blocked auto-start. Open Scrcpy Link Companion once on your phone and tap Start Companion (or allow background activity).",
                     comment: "Companion start blocked by Android background FGS restriction"
                 ),
                 compactDetail
@@ -193,7 +246,7 @@ public enum AndroidCompanionProtocol {
             || lower.contains("service not found") {
             return (
                 NSLocalizedString(
-                    "Companion service component was not found in Scrcpy Cam. Please reinstall Scrcpy Cam v1.1.0+ on Android.",
+                    "Companion service component was not found in Scrcpy Link Companion. Please reinstall Scrcpy Link Companion v1.2.0+ on Android.",
                     comment: "Companion component missing in APK"
                 ),
                 compactDetail
@@ -203,7 +256,7 @@ public enum AndroidCompanionProtocol {
         if lower.contains("securityexception") || lower.contains("permission denial") {
             return (
                 NSLocalizedString(
-                    "Android denied ADB permission to launch the companion service. Please open Scrcpy Cam on your phone to start it manually.",
+                    "Android denied ADB permission to launch the companion service. Please open Scrcpy Link Companion on your phone to start it manually.",
                     comment: "Companion launch permission denial"
                 ),
                 compactDetail
@@ -213,7 +266,7 @@ public enum AndroidCompanionProtocol {
         if lower.contains("address already in use") || (target == .unified && hasLegacyResidue) {
             return (
                 NSLocalizedString(
-                    "Scrcpy Cam companion did not respond on scrcpy_companion. Uninstall the legacy standalone Companion package below or open Scrcpy Cam on your phone and tap Start.",
+                    "Scrcpy Link Companion did not respond on scrcpy_companion. Uninstall the legacy companion package(s) below or open Scrcpy Link Companion on your phone and tap Start.",
                     comment: "Companion did not respond with legacy residue present"
                 ),
                 compactDetail
@@ -221,12 +274,13 @@ public enum AndroidCompanionProtocol {
         }
 
         let fallbackMsg: String
-        if target == .unified {
+        switch target {
+        case .unified, .legacyCam:
             fallbackMsg = NSLocalizedString(
-                "Scrcpy Cam companion did not respond after launch attempts. Open Scrcpy Cam on Android and tap Start Companion, or check Battery / Auto-Launch permissions.",
+                "Scrcpy Link Companion did not respond after launch attempts. Open Scrcpy Link Companion on Android and tap Start Companion, or check Battery / Auto-Launch permissions.",
                 comment: "Unified companion start timeout"
             )
-        } else {
+        case .legacy, .none:
             fallbackMsg = NSLocalizedString(
                 "Companion service did not respond after launch attempts. Please check ADB connection and Android background permissions.",
                 comment: "Legacy companion start timeout"
@@ -237,19 +291,27 @@ public enum AndroidCompanionProtocol {
 
     public struct NotificationListenerAccessStatus: Equatable {
         public let unifiedGranted: Bool
+        public let legacyCamGranted: Bool
         public let legacyGranted: Bool
+
+        public init(unifiedGranted: Bool, legacyCamGranted: Bool = false, legacyGranted: Bool) {
+            self.unifiedGranted = unifiedGranted
+            self.legacyCamGranted = legacyCamGranted
+            self.legacyGranted = legacyGranted
+        }
     }
 
     /// Parses `settings get secure enabled_notification_listeners` (colon-separated ComponentName list)
-    /// without false positives between the unified `com.fengkaobanli.scrcpycam` component and the
-    /// deprecated standalone `com.scrcpy.remote.companion` component.
+    /// without false positives across `com.fengkaobanli.scrcpylink`, `com.fengkaobanli.scrcpycam`,
+    /// and `com.scrcpy.remote.companion`.
     public static func parseNotificationListenerAccess(fromEnabledListenersOutput output: String) -> NotificationListenerAccessStatus {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.lowercased() != "null" else {
-            return NotificationListenerAccessStatus(unifiedGranted: false, legacyGranted: false)
+            return NotificationListenerAccessStatus(unifiedGranted: false, legacyCamGranted: false, legacyGranted: false)
         }
 
         var unifiedGranted = false
+        var legacyCamGranted = false
         var legacyGranted = false
 
         for rawEntry in trimmed.components(separatedBy: ":") {
@@ -263,11 +325,17 @@ public enum AndroidCompanionProtocol {
 
             if pkg == unifiedPackageName && normalizedClass == "com.scrcpy.remote.companion.CompanionNotificationListener" {
                 unifiedGranted = true
+            } else if pkg == legacyCamPackageName && normalizedClass == "com.scrcpy.remote.companion.CompanionNotificationListener" {
+                legacyCamGranted = true
             } else if pkg == legacyPackageName && normalizedClass == "com.scrcpy.remote.companion.CompanionNotificationListener" {
                 legacyGranted = true
             }
         }
-        return NotificationListenerAccessStatus(unifiedGranted: unifiedGranted, legacyGranted: legacyGranted)
+        return NotificationListenerAccessStatus(
+            unifiedGranted: unifiedGranted,
+            legacyCamGranted: legacyCamGranted,
+            legacyGranted: legacyGranted
+        )
     }
 
     /// Builds a colon-separated `enabled_notification_listeners` value appending `component`
@@ -351,13 +419,15 @@ public enum AndroidCompanionProtocol {
 // MARK: - Unified Ecosystem Status Models
 
 public enum AndroidUnifiedInstallState: Equatable {
-    /// Unified `Scrcpy Cam` (`com.fengkaobanli.scrcpycam`) v1.1.0+ (`versionCode >= 2`) installed.
+    /// Primary `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`) v1.2.0+ (`versionCode >= 3`) installed.
     case unifiedReady
-    /// `Scrcpy Cam` installed, but older than v1.1.0 (`versionCode < 2`); must upgrade for merged companion.
+    /// Installed `com.fengkaobanli.scrcpylink` (`versionCode < 3`) or pre-unified `com.fengkaobanli.scrcpycam` (`versionCode < 2`) requires upgrade.
     case unifiedNeedsUpgrade
-    /// Unified `Scrcpy Cam` not installed; deprecated standalone `com.scrcpy.remote.companion` is present.
+    /// Primary package not installed; legacy unified `com.fengkaobanli.scrcpycam` (v1.1.0+, `versionCode >= 2`) is active in compatibility mode.
+    case legacyCamCompatibilityMode
+    /// Primary and legacy-cam packages not installed; deprecated standalone `com.scrcpy.remote.companion` is active.
     case legacyCompatibilityMode
-    /// Neither unified `Scrcpy Cam` nor deprecated standalone companion is installed.
+    /// None of the three companion packages is installed.
     case notInstalled
 }
 
@@ -384,7 +454,26 @@ public struct AndroidCompanionServiceStatus: Equatable {
     public let deviceBrand: String
     public let deviceSdkInt: Int
     public let unifiedNotificationAccessGranted: Bool
+    public let legacyCamNotificationAccessGranted: Bool
     public let legacyNotificationAccessGranted: Bool
+
+    public init(
+        isRunning: Bool,
+        protocolVersion: Int,
+        deviceBrand: String,
+        deviceSdkInt: Int,
+        unifiedNotificationAccessGranted: Bool,
+        legacyCamNotificationAccessGranted: Bool = false,
+        legacyNotificationAccessGranted: Bool
+    ) {
+        self.isRunning = isRunning
+        self.protocolVersion = protocolVersion
+        self.deviceBrand = deviceBrand
+        self.deviceSdkInt = deviceSdkInt
+        self.unifiedNotificationAccessGranted = unifiedNotificationAccessGranted
+        self.legacyCamNotificationAccessGranted = legacyCamNotificationAccessGranted
+        self.legacyNotificationAccessGranted = legacyNotificationAccessGranted
+    }
 }
 
 public struct AndroidRemoteCamServiceStatus: Equatable {
@@ -405,33 +494,67 @@ public struct AndroidEcosystemStatusReport: Equatable {
     public let app: AndroidUnifiedAppStatus
     public let companionService: AndroidCompanionServiceStatus
     public let remoteCamService: AndroidRemoteCamServiceStatus
+    public let legacyCamApp: AndroidLegacyCompanionStatus
     public let legacyCompanion: AndroidLegacyCompanionStatus
 
-    /// True when the unified `Scrcpy Cam` (`com.fengkaobanli.scrcpycam`, `versionCode >= 2`) is installed.
+    /// True when the primary `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`, `versionCode >= 3`) is installed.
     public var isUnifiedApp: Bool {
         app.isUnifiedVersion
     }
 
-    /// True when `Scrcpy Cam` is installed at an older pre-unified version (e.g. `v1.0.0` / `versionCode == 1`).
+    /// True when an installed package lacks companion support and requires an upgrade.
     public var needsUnifiedUpgrade: Bool {
-        app.needsUpgrade
+        if app.needsUpgrade { return true }
+        return !app.isInstalled
+            && legacyCamApp.isInstalled
+            && legacyCamApp.versionCode < AndroidCompanionProtocol.legacyCamExpectedVersionCode
+            && !legacyCompanion.isInstalled
     }
 
-    /// True when the unified app v1.1.0+ is installed AND the deprecated standalone package still lingers.
+    /// True when primary v1.2.0+ is installed AND legacy unified `com.fengkaobanli.scrcpycam` still lingers.
+    public var hasLegacyCamResidue: Bool {
+        app.isUnifiedVersion && legacyCamApp.isInstalled
+    }
+
+    /// True when primary v1.2.0+ is installed AND deprecated standalone `com.scrcpy.remote.companion` still lingers.
     public var hasLegacyStandaloneResidue: Bool {
         app.isUnifiedVersion && legacyCompanion.isInstalled
     }
 
-    /// True when the device relies on the deprecated standalone Companion APK for companion capabilities.
+    /// All legacy packages still installed alongside primary `com.fengkaobanli.scrcpylink` (may contain 0, 1, or 2 packages).
+    public var legacyResiduePackages: [AndroidLegacyCompanionStatus] {
+        guard app.isUnifiedVersion else { return [] }
+        var items: [AndroidLegacyCompanionStatus] = []
+        if legacyCamApp.isInstalled { items.append(legacyCamApp) }
+        if legacyCompanion.isInstalled { items.append(legacyCompanion) }
+        return items
+    }
+
+    /// True when primary v1.2.0+ is installed AND at least one older generation package still lingers.
+    public var hasLegacyResidue: Bool {
+        !legacyResiduePackages.isEmpty
+    }
+
+    /// True when the device relies on a previous generation package (`scrcpycam` or standalone `companion`) for companion features.
     public var isUsingLegacyCompanionFallback: Bool {
-        !app.isUnifiedVersion && legacyCompanion.isInstalled
+        !app.isUnifiedVersion && (preferredLaunchTarget == .legacyCam || preferredLaunchTarget == .legacy)
+    }
+
+    /// True when either the primary app or legacy `com.fengkaobanli.scrcpycam` (which hosts TCP 19527) is installed.
+    public var hasRemoteCamCapableApp: Bool {
+        app.isInstalled || legacyCamApp.isInstalled
     }
 
     public var preferredLaunchTarget: AndroidCompanionProtocol.CompanionLaunchTarget {
         AndroidCompanionProtocol.resolvePreferredTarget(
             unifiedVersionCode: app.versionCode,
+            legacyCamVersionCode: legacyCamApp.versionCode,
             legacyVersionCode: legacyCompanion.versionCode
         )
+    }
+
+    public var activePackageName: String {
+        AndroidCompanionProtocol.packageName(for: preferredLaunchTarget)
     }
 
     public var installState: AndroidUnifiedInstallState {
@@ -441,8 +564,14 @@ public struct AndroidEcosystemStatusReport: Equatable {
         if app.needsUpgrade {
             return .unifiedNeedsUpgrade
         }
+        if legacyCamApp.isInstalled && legacyCamApp.versionCode >= AndroidCompanionProtocol.legacyCamExpectedVersionCode {
+            return .legacyCamCompatibilityMode
+        }
         if legacyCompanion.isInstalled {
             return .legacyCompatibilityMode
+        }
+        if legacyCamApp.isInstalled {
+            return .unifiedNeedsUpgrade
         }
         return .notInstalled
     }
@@ -452,6 +581,8 @@ public struct AndroidEcosystemStatusReport: Equatable {
         switch preferredLaunchTarget {
         case .unified:
             return companionService.unifiedNotificationAccessGranted
+        case .legacyCam:
+            return companionService.legacyCamNotificationAccessGranted
         case .legacy:
             return companionService.legacyNotificationAccessGranted
         case .none:
@@ -459,10 +590,11 @@ public struct AndroidEcosystemStatusReport: Equatable {
         }
     }
 
-    /// Pure factory for deterministic status classification and unit testing.
+    /// Pure factory for deterministic 3-generation status classification and unit testing.
     public static func build(
         serial: String,
         unifiedDumpsysOutput: String,
+        legacyCamDumpsysOutput: String = "",
         legacyDumpsysOutput: String,
         enabledListenersOutput: String,
         pong: AndroidCompanionProtocol.PongInfo?,
@@ -471,6 +603,7 @@ public struct AndroidEcosystemStatusReport: Equatable {
         checkedAt: Date = Date()
     ) -> AndroidEcosystemStatusReport {
         let unifiedInfo = AndroidCompanionProtocol.parsePackageVersionInfo(fromDumpsysOutput: unifiedDumpsysOutput)
+        let legacyCamInfo = AndroidCompanionProtocol.parsePackageVersionInfo(fromDumpsysOutput: legacyCamDumpsysOutput)
         let legacyInfo = AndroidCompanionProtocol.parsePackageVersionInfo(fromDumpsysOutput: legacyDumpsysOutput)
         let notifAccess = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: enabledListenersOutput)
 
@@ -488,11 +621,18 @@ public struct AndroidEcosystemStatusReport: Equatable {
             deviceBrand: pong?.brand ?? "",
             deviceSdkInt: pong?.sdkInt ?? 0,
             unifiedNotificationAccessGranted: notifAccess.unifiedGranted,
+            legacyCamNotificationAccessGranted: notifAccess.legacyCamGranted,
             legacyNotificationAccessGranted: notifAccess.legacyGranted
         )
         let camSvc = AndroidRemoteCamServiceStatus(
             port: camPort,
             isPortReachable: camPortReachable
+        )
+        let legacyCamStatus = AndroidLegacyCompanionStatus(
+            packageName: AndroidCompanionProtocol.legacyCamPackageName,
+            isInstalled: legacyCamInfo != nil,
+            versionCode: legacyCamInfo?.versionCode ?? 0,
+            versionName: legacyCamInfo?.versionName ?? ""
         )
         let legacyStatus = AndroidLegacyCompanionStatus(
             packageName: AndroidCompanionProtocol.legacyPackageName,
@@ -506,6 +646,7 @@ public struct AndroidEcosystemStatusReport: Equatable {
             app: appStatus,
             companionService: companionSvc,
             remoteCamService: camSvc,
+            legacyCamApp: legacyCamStatus,
             legacyCompanion: legacyStatus
         )
     }
@@ -604,17 +745,27 @@ public final class AndroidCompanionBridge {
         public var succeeded: Bool { pong != nil }
     }
 
+    public struct LegacyCleanupResult: Equatable {
+        public let removedPackages: [String]
+        public let failedPackages: [String]
+        public let output: String
+
+        public var succeeded: Bool {
+            !removedPackages.isEmpty && failedPackages.isEmpty
+        }
+    }
+
     private init() {}
 
     /// Ensures the Android Companion service is actively listening on `localabstract:scrcpy_companion`.
     ///
     /// Priority order:
     /// 1. Already running (`PING` responds with protocol >= 3).
-    /// 2. Unified `Scrcpy Cam` (`com.fengkaobanli.scrcpycam`, `versionCode >= 2`) — launches its
+    /// 2. Primary `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`, `versionCode >= 3`) — launches its
     ///    exported `CompanionService` (FGS -> startservice -> translucent trampoline Activity).
-    /// 3. Backward compatibility fallback: if unified v1.1.0+ is not installed, uses existing
-    ///    legacy `com.scrcpy.remote.companion` (or optionally deploys the bundled legacy APK when
-    ///    `allowLegacyAPKInstallFallback` is true).
+    /// 3. Legacy unified `Scrcpy Cam` (`com.fengkaobanli.scrcpycam`, `versionCode >= 2`).
+    /// 4. Backward compatibility fallback: deprecated standalone `com.scrcpy.remote.companion` (or
+    ///    optionally deploys the bundled legacy APK when `allowLegacyAPKInstallFallback` is true).
     public func ensureCompanionReady(
         serial: String,
         listenPort: Int,
@@ -673,9 +824,15 @@ public final class AndroidCompanionBridge {
                 return StartResult(pong: nil, target: .none, userMessage: offlineMsg, technicalDetail: "transport offline: \(serial)")
             }
 
-            // 2. Inspect unified `Scrcpy Cam` first, then legacy standalone package.
+            // 2. Inspect 3-generation packages in priority order:
+            //    `com.fengkaobanli.scrcpylink` -> `com.fengkaobanli.scrcpycam` -> `com.scrcpy.remote.companion`.
             let unifiedVersion = queryInstalledVersionCode(
                 packageName: AndroidCompanionProtocol.unifiedPackageName,
+                serial: serial,
+                listenPort: listenPort
+            )
+            let legacyCamVersion = queryInstalledVersionCode(
+                packageName: AndroidCompanionProtocol.legacyCamPackageName,
                 serial: serial,
                 listenPort: listenPort
             )
@@ -686,12 +843,12 @@ public final class AndroidCompanionBridge {
             )
             var launchTarget = AndroidCompanionProtocol.resolvePreferredTarget(
                 unifiedVersionCode: unifiedVersion,
+                legacyCamVersionCode: legacyCamVersion,
                 legacyVersionCode: legacyVersion
             )
 
-            // 2.5. If unified Scrcpy Cam v1.1.0+ is NOT present, optionally fall back to bundled legacy APK
-            // so existing launcher/telemetry flows keep working on devices that haven't installed Scrcpy Cam v1.1.0+ yet.
-            if launchTarget != .unified {
+            // 2.5. Only fall back to bundled legacy APK if neither primary v1.2.0+ nor legacy unified v1.1.0+ is present.
+            if launchTarget != .unified && launchTarget != .legacyCam {
                 if allowLegacyAPKInstallFallback && (forceReinstall || legacyVersion < AndroidCompanionProtocol.legacyExpectedVersionCode) {
                     if installBundledLegacyCompanionAPK(serial: serial, listenPort: listenPort) {
                         launchTarget = .legacy
@@ -701,12 +858,27 @@ public final class AndroidCompanionBridge {
                         return StartResult(pong: nil, target: .none, userMessage: note, technicalDetail: note)
                     }
                 } else if launchTarget == .none {
-                    let message = unifiedVersion > 0
-                        ? NSLocalizedString("Current Scrcpy Cam is outdated. Upgrade to v1.1.0+ (unified) to enable the built-in Companion service.", comment: "Unified upgrade required guidance")
-                        : NSLocalizedString("Install the single Scrcpy Cam v1.1.0+ APK on your Android device to enable Companion & Remote Camera.", comment: "Install unified Scrcpy Cam guidance")
+                    let message = (unifiedVersion > 0 || legacyCamVersion > 0)
+                        ? NSLocalizedString("Current Scrcpy Link Companion is outdated. Upgrade to v1.2.0+ (scrcpy-link-companion-release.apk) to enable the latest Companion service.", comment: "Unified upgrade required guidance")
+                        : NSLocalizedString("Install Scrcpy Link Companion v1.2.0+ (scrcpy-link-companion-release.apk) on your Android device to enable Companion & Remote Camera.", comment: "Install unified companion guidance")
                     recordFailure(for: serial, error: message)
-                    return StartResult(pong: nil, target: .none, userMessage: message, technicalDetail: "unifiedVersion=\(unifiedVersion), legacyVersion=\(legacyVersion)")
+                    return StartResult(
+                        pong: nil,
+                        target: .none,
+                        userMessage: message,
+                        technicalDetail: "unifiedVersion=\(unifiedVersion), legacyCamVersion=\(legacyCamVersion), legacyVersion=\(legacyVersion)"
+                    )
                 }
+            }
+
+            let hostLabel: String
+            switch launchTarget {
+            case .unified:
+                hostLabel = "Scrcpy Link Companion"
+            case .legacyCam:
+                hostLabel = "Scrcpy Cam (Compat)"
+            case .legacy, .none:
+                hostLabel = "Legacy Companion"
             }
 
             var shellOutputs: [String] = []
@@ -724,7 +896,6 @@ public final class AndroidCompanionBridge {
             if !AndroidCompanionProtocol.shellOutputIndicatesLaunchError(fgsOut) {
                 if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 6, delayMs: 120, pingTimeoutSeconds: 0.6) {
                     recordSuccess(for: serial)
-                    let hostLabel = (launchTarget == .unified) ? "Scrcpy Cam" : "Legacy Companion"
                     let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
                     setStatusNote(okMsg)
                     return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
@@ -744,7 +915,6 @@ public final class AndroidCompanionBridge {
             if !AndroidCompanionProtocol.shellOutputIndicatesLaunchError(bgOut) {
                 if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 5, delayMs: 120, pingTimeoutSeconds: 0.6) {
                     recordSuccess(for: serial)
-                    let hostLabel = (launchTarget == .unified) ? "Scrcpy Cam" : "Legacy Companion"
                     let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
                     setStatusNote(okMsg)
                     return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
@@ -763,7 +933,6 @@ public final class AndroidCompanionBridge {
             }
             if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 8, delayMs: 140, pingTimeoutSeconds: 0.6) {
                 recordSuccess(for: serial)
-                let hostLabel = (launchTarget == .unified) ? "Scrcpy Cam" : "Legacy Companion"
                 let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
                 setStatusNote(okMsg)
                 return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
@@ -771,9 +940,7 @@ public final class AndroidCompanionBridge {
 
             // 3D. Optional read-only diagnostics when triggered explicitly by user tapping Start
             if collectExtendedDiagnostics {
-                let targetPkg = (launchTarget == .unified)
-                    ? AndroidCompanionProtocol.unifiedPackageName
-                    : AndroidCompanionProtocol.legacyPackageName
+                let targetPkg = AndroidCompanionProtocol.packageName(for: launchTarget)
                 let svcDump = runShell(
                     serial: serial,
                     listenPort: listenPort,
@@ -797,7 +964,7 @@ public final class AndroidCompanionBridge {
             let summary = AndroidCompanionProtocol.summarizeLaunchFailure(
                 target: launchTarget,
                 shellOutputs: shellOutputs,
-                hasLegacyResidue: (launchTarget == .unified && legacyVersion > 0)
+                hasLegacyResidue: (launchTarget == .unified && (legacyCamVersion > 0 || legacyVersion > 0))
             )
             recordFailure(for: serial, error: summary.userMessage)
             return StartResult(
@@ -971,14 +1138,22 @@ public final class AndroidCompanionBridge {
         }
     }
 
-    /// Lightweight read-only inspection of the unified `Scrcpy Cam` app (`com.fengkaobanli.scrcpycam`),
-    /// its merged Companion v3 service, NotificationListener permission, TCP 19527 reachability,
-    /// and any deprecated standalone `com.scrcpy.remote.companion` residue.
+    /// Lightweight read-only inspection across all 3 generations of Android Companion packages:
+    /// 1. Primary `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink` v1.2.0+)
+    /// 2. Legacy unified `Scrcpy Cam` (`com.fengkaobanli.scrcpycam` v1.1.0+)
+    /// 3. Deprecated standalone Companion (`com.scrcpy.remote.companion`)
+    /// plus Companion v3 socket liveness, NotificationListener permission, and TCP 19527 reachability.
     public func inspectEcosystemStatus(serial: String, host: String, listenPort: Int) -> AndroidEcosystemStatusReport {
         let unifiedDump = runShell(
             serial: serial,
             listenPort: listenPort,
             command: "dumpsys package \(AndroidCompanionProtocol.unifiedPackageName) 2>/dev/null | grep -E 'versionCode=|versionName=' | head -n 4",
+            timeoutSeconds: 4.0
+        )
+        let legacyCamDump = runShell(
+            serial: serial,
+            listenPort: listenPort,
+            command: "dumpsys package \(AndroidCompanionProtocol.legacyCamPackageName) 2>/dev/null | grep -E 'versionCode=|versionName=' | head -n 4",
             timeoutSeconds: 4.0
         )
         let legacyDump = runShell(
@@ -1000,6 +1175,7 @@ public final class AndroidCompanionBridge {
         return AndroidEcosystemStatusReport.build(
             serial: serial,
             unifiedDumpsysOutput: unifiedDump,
+            legacyCamDumpsysOutput: legacyCamDump,
             legacyDumpsysOutput: legacyDump,
             enabledListenersOutput: listenersOut,
             pong: pong,
@@ -1008,10 +1184,8 @@ public final class AndroidCompanionBridge {
         )
     }
 
-    /// Grants notification-listener access via ADB, prioritizing the unified
-    /// `com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener`
-    /// component and falling back to the legacy standalone component only when unified v1.1.0+
-    /// is not installed.
+    /// Grants notification-listener access via ADB in strict 3-generation priority:
+    /// `com.fengkaobanli.scrcpylink` -> `com.fengkaobanli.scrcpycam` -> `com.scrcpy.remote.companion`.
     public func grantNotificationListenerPermission(
         serial: String,
         listenPort: Int,
@@ -1026,6 +1200,11 @@ public final class AndroidCompanionBridge {
                 serial: serial,
                 listenPort: listenPort
             )
+            let legacyCamVersion = queryInstalledVersionCode(
+                packageName: AndroidCompanionProtocol.legacyCamPackageName,
+                serial: serial,
+                listenPort: listenPort
+            )
             let legacyVersion = queryInstalledVersionCode(
                 packageName: AndroidCompanionProtocol.legacyPackageName,
                 serial: serial,
@@ -1033,6 +1212,7 @@ public final class AndroidCompanionBridge {
             )
             target = AndroidCompanionProtocol.resolvePreferredTarget(
                 unifiedVersionCode: unifiedVersion,
+                legacyCamVersionCode: legacyCamVersion,
                 legacyVersionCode: legacyVersion
             )
         }
@@ -1074,17 +1254,67 @@ public final class AndroidCompanionBridge {
         return !putLower.contains("error") && !putLower.contains("exception") && !putLower.contains("denied")
     }
 
+    /// Manually stops and uninstalls one or more legacy companion packages (`com.fengkaobanli.scrcpycam`
+    /// and/or `com.scrcpy.remote.companion`) to prevent `scrcpy_companion` socket or TCP 19527 port conflicts.
+    /// Must ONLY be called after explicit user confirmation.
+    public func uninstallLegacyPackages(
+        _ packageNames: [String],
+        serial: String,
+        listenPort: Int
+    ) -> LegacyCleanupResult {
+        let allowed = Set([
+            AndroidCompanionProtocol.legacyCamPackageName,
+            AndroidCompanionProtocol.legacyPackageName
+        ])
+        let targets = packageNames.filter { allowed.contains($0) }
+        guard !targets.isEmpty else {
+            return LegacyCleanupResult(removedPackages: [], failedPackages: [], output: "")
+        }
+
+        var removed: [String] = []
+        var failed: [String] = []
+        var outputs: [String] = []
+
+        for pkg in targets {
+            _ = runShell(
+                serial: serial,
+                listenPort: listenPort,
+                command: AndroidCompanionProtocol.buildStopPackageCommand(pkg),
+                timeoutSeconds: 4.0
+            )
+            let out = runShell(
+                serial: serial,
+                listenPort: listenPort,
+                command: AndroidCompanionProtocol.buildUninstallPackageCommand(pkg),
+                timeoutSeconds: 10.0
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if out.contains("Success") {
+                removed.append(pkg)
+            } else {
+                failed.append(pkg)
+            }
+            if !out.isEmpty {
+                outputs.append("\(pkg): \(out)")
+            }
+        }
+
+        return LegacyCleanupResult(
+            removedPackages: removed,
+            failedPackages: failed,
+            output: outputs.joined(separator: " | ")
+        )
+    }
+
     /// Manually uninstalls the deprecated standalone `com.scrcpy.remote.companion` package.
     /// Must ONLY be called after explicit user confirmation.
     public func uninstallLegacyStandaloneCompanion(serial: String, listenPort: Int) -> (success: Bool, output: String) {
-        let out = runShell(
+        let result = uninstallLegacyPackages(
+            [AndroidCompanionProtocol.legacyPackageName],
             serial: serial,
-            listenPort: listenPort,
-            command: AndroidCompanionProtocol.buildUninstallLegacyCompanionCommand(),
-            timeoutSeconds: 10.0
+            listenPort: listenPort
         )
-        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed.contains("Success"), trimmed)
+        return (result.succeeded, result.output)
     }
 
     public static func probeTCPPortOpen(host: String, port: Int, timeoutSeconds: Double = 1.0) -> Bool {

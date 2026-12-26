@@ -2797,11 +2797,23 @@ struct RemoteCameraSettingsView: View {
             }
 
             Section(
-                header: Text(NSLocalizedString("Scrcpy Cam (Android Companion)", comment: "Unified Scrcpy Cam section header")),
-                footer: Text(NSLocalizedString("Android uses the single unified Scrcpy Cam v1.1.0+ app for Remote Camera, Haptics, and Companion services.", comment: "Remote camera settings unified app note"))
+                header: Text(NSLocalizedString("Scrcpy Link Companion (Android)", comment: "Unified Scrcpy Link Companion section header")),
+                footer: Text(NSLocalizedString("Android uses Scrcpy Link Companion v1.2.0+ (com.fengkaobanli.scrcpylink) for root-free Companion sync as well as optional Root Remote Camera & Haptics.", comment: "Remote camera settings unified companion note"))
             ) {
                 NavigationLink(destination: MultiWindowAndLauncherSettingsView()) {
-                    Label(NSLocalizedString("Inspect Scrcpy Cam & Companion Status", comment: "Link to unified status monitor"), systemImage: "stethoscope")
+                    HStack(spacing: 10) {
+                        Image("CompanionCardIcon")
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(width: 24, height: 24)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                            )
+                        Text(NSLocalizedString("Inspect Scrcpy Link Companion Status", comment: "Link to unified companion status monitor"))
+                    }
                 }
             }
 

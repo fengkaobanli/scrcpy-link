@@ -1400,8 +1400,8 @@ public struct DeviceAppLauncherView: View {
                     _ = adb.executeADBCommand(["connect", effectiveSerial], returnCode: &rc)
                 }
 
-                // PRIMARY PATH (Unified Scrcpy Cam v1.1.0+ Companion Service, with legacy APK fallback):
-                // Connects to `localabstract:scrcpy_companion` running in `com.fengkaobanli.scrcpycam`
+                // PRIMARY PATH (Scrcpy Link Companion v1.2.0+ Companion Service, with legacy Scrcpy Cam / APK fallback):
+                // Connects to `localabstract:scrcpy_companion` running in `com.fengkaobanli.scrcpylink`
                 // (authentic OEM theme icons + LauncherApps clone labels).
                 let cloneHintOut = Self.runShellQuery(
                     serial: effectiveSerial,

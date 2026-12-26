@@ -490,7 +490,7 @@ public struct DeviceNotificationsSheet: View {
                             Label("Notification Access Required", systemImage: "bell.slash.fill")
                                 .font(.headline)
                                 .foregroundColor(.orange)
-                            Text("Grant Scrcpy Cam notification access on your Android phone to receive real-time notifications and media controls.")
+                            Text(NSLocalizedString("Grant Scrcpy Link Companion notification access on your Android phone to receive real-time notifications and media controls.", comment: "Notification listener prompt in control center"))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
 
