@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="shuttleGrad" gradientUnits="userSpaceOnUse" x1="265.927" y1="758.073" x2="758.073" y2="265.927">
+      <stop offset="0%" stop-color="#C0C0C0" />
+      <stop offset="100%" stop-color="#DCDCDC" />
+    </linearGradient>
+  </defs>
+  <path d="M 218.288,512 A 293.712,293.712 0 0 1 512,218.288 L 512,301.112 A 210.888,210.888 0 0 0 301.112,512 Z" fill="#FFFFFF" />
+  <path d="M 805.712,512 A 293.712,293.712 0 0 1 512,805.712 L 512,722.888 A 210.888,210.888 0 0 0 722.888,512 Z" fill="#FFFFFF" />
+  <path d="M 265.927,699.016 L 699.016,265.927 A 41.76,41.76 0 0 1 758.073,324.984 L 324.984,758.073 A 41.76,41.76 0 0 1 265.927,699.016 Z" fill="url(#shuttleGrad)" />
+</svg>

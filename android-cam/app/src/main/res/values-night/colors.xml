@@ -72,4 +72,7 @@
     <!-- Preview Surface -->
     <color name="preview_stage_bg">#0A0D11</color>
     <color name="preview_overlay_bg">#CC0A0D11</color>
+
+    <!-- App Launcher Icon Background (Single Source of Truth) -->
+    <color name="ic_launcher_background">#14161B</color>
 </resources>
