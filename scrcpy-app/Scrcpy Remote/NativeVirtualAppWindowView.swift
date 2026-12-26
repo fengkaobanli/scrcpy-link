@@ -121,6 +121,11 @@ public struct NativeVirtualAppWindowView: View {
     @State private var hasStartedSession: Bool = false
     @State private var inlineUnlockSerial: String? = nil
     @State private var isCheckingPreLaunchLock: Bool = false
+    @State private var showSkipLockCheckButton: Bool = false
+    @State private var preLaunchCheckGeneration: UInt64 = 0
+    @State private var preLaunchCheckTask: Task<Void, Never>? = nil
+    @State private var skipLockCheckHintWorkItem: DispatchWorkItem? = nil
+    @State private var pendingPreLaunchViewport: (size: CGSize, scale: CGFloat)? = nil
     @State private var isAwaitingViewportForResume: Bool = false
     @State private var initialViewportFallbackWorkItem: DispatchWorkItem? = nil
 
@@ -294,6 +299,10 @@ public struct NativeVirtualAppWindowView: View {
                 dimWorkItem?.cancel()
                 initialViewportFallbackWorkItem?.cancel()
                 initialViewportFallbackWorkItem = nil
+                skipLockCheckHintWorkItem?.cancel()
+                skipLockCheckHintWorkItem = nil
+                preLaunchCheckTask?.cancel()
+                preLaunchCheckTask = nil
                 initialViewportCoordinator.cancelPending()
                 // Dedicated iPadOS window scenes are deterministically torn down by close button,
                 // ActiveVirtualWindowsSheet, or `UIScene.didDisconnectNotification` — never prematurely
@@ -932,15 +941,29 @@ public struct NativeVirtualAppWindowView: View {
 
             switch session.state {
             case .idle:
-                HStack(spacing: 10) {
-                    ProgressView()
+                VStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.white)
+                        Text(isCheckingPreLaunchLock
+                             ? NSLocalizedString("Checking device lock status...", comment: "Pre-launch lock status check")
+                             : NSLocalizedString("Starting virtual window...", comment: "Starting virtual window"))
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                    }
+                    if isCheckingPreLaunchLock && showSkipLockCheckButton {
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            skipPreLaunchLockCheckAndStart()
+                        } label: {
+                            Text(NSLocalizedString("Skip check & open now", comment: "Skip pre-launch lock check escape hatch"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
                         .tint(.white)
-                    Text(isCheckingPreLaunchLock
-                         ? NSLocalizedString("Checking device lock status...", comment: "Pre-launch lock status check")
-                         : NSLocalizedString("Starting virtual window...", comment: "Starting virtual window"))
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.85))
-                        .multilineTextAlignment(.center)
+                        .transition(.opacity)
+                    }
                 }
                 .padding(.top, 4)
 
@@ -1149,33 +1172,104 @@ public struct NativeVirtualAppWindowView: View {
             return
         }
 
+        preLaunchCheckTask?.cancel()
+        skipLockCheckHintWorkItem?.cancel()
+        preLaunchCheckGeneration &+= 1
+        let activeGen = preLaunchCheckGeneration
+        pendingPreLaunchViewport = (viewportSize, scale)
         isCheckingPreLaunchLock = true
+        showSkipLockCheckButton = false
+
+        let hintItem = DispatchWorkItem {
+            guard preLaunchCheckGeneration == activeGen, isCheckingPreLaunchLock else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showSkipLockCheckButton = true
+            }
+        }
+        skipLockCheckHintWorkItem = hintItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: hintItem)
+
+        struct PreLaunchLockGateOutcome: Sendable {
+            let serial: String
+            let lockState: AndroidDeviceLockState
+        }
+
         let p = payload
-        Task { @MainActor in
-            let effectiveSerial = await DeviceUnlockCoordinator.resolveEffectiveSerial(
-                sessionID: p.sessionID,
-                host: p.host,
-                port: p.port,
-                deviceDisplayName: p.deviceDisplayName,
-                useTailscale: p.useTailscale
-            )
-            let lockState = await DeviceUnlockCoordinator.shared.evaluateLockStateWithSilentWake(serial: effectiveSerial)
-            isCheckingPreLaunchLock = false
+        let fallbackSerial = DeviceEndpointAddress.formatSerial(host: p.host, port: p.port)
+        preLaunchCheckTask = Task { @MainActor in
+            defer {
+                if preLaunchCheckGeneration == activeGen {
+                    skipLockCheckHintWorkItem?.cancel()
+                    skipLockCheckHintWorkItem = nil
+                    isCheckingPreLaunchLock = false
+                    showSkipLockCheckButton = false
+                    preLaunchCheckTask = nil
+                }
+            }
+
+            let probeResult: PreLaunchLockGateOutcome? =
+                await DeviceUnlockCoordinator.withHardTimeout(
+                    seconds: DeviceUnlockCoordinator.defaultHardTimeoutSeconds,
+                    fallback: nil
+                ) {
+                    let effectiveSerial = await DeviceUnlockCoordinator.resolveEffectiveSerial(
+                        sessionID: p.sessionID,
+                        host: p.host,
+                        port: p.port,
+                        deviceDisplayName: p.deviceDisplayName,
+                        useTailscale: p.useTailscale
+                    )
+                    let state = await DeviceUnlockCoordinator.shared.evaluateLockStateWithSilentWake(serial: effectiveSerial)
+                    return PreLaunchLockGateOutcome(serial: effectiveSerial, lockState: state)
+                }
+
+            guard preLaunchCheckGeneration == activeGen, !Task.isCancelled else { return }
+
+            let effectiveSerial: String
+            let lockState: AndroidDeviceLockState
+            if let probeResult {
+                effectiveSerial = probeResult.serial
+                lockState = probeResult.lockState
+            } else {
+                NSLog("⏱️ [LockProbe] Window pre-launch gate timed out (%.1fs) for %@; fail-open launching virtual window",
+                      DeviceUnlockCoordinator.defaultHardTimeoutSeconds,
+                      fallbackSerial)
+                effectiveSerial = fallbackSerial
+                lockState = .unknown
+            }
 
             if lockState == .locked {
                 inlineUnlockSerial = effectiveSerial
             } else {
-                // Prefer the freshest full display-surface bounds observed while checking lock state.
-                let fresh = initialViewportCoordinator.resolvedViewportForResumeOrReconnect(
-                    fallbackWindowSize: hostWindow?.bounds.size ?? viewportSize,
-                    fallbackScale: hostWindow?.screen.scale ?? scale
-                )
-                session.start(
-                    initialViewportSizePoints: fresh?.size ?? viewportSize,
-                    scale: fresh?.scale ?? scale
-                )
+                startSessionWithFreshestViewport(fallbackSize: viewportSize, fallbackScale: scale)
             }
         }
+    }
+
+    private func skipPreLaunchLockCheckAndStart() {
+        preLaunchCheckGeneration &+= 1
+        preLaunchCheckTask?.cancel()
+        preLaunchCheckTask = nil
+        skipLockCheckHintWorkItem?.cancel()
+        skipLockCheckHintWorkItem = nil
+        isCheckingPreLaunchLock = false
+        showSkipLockCheckButton = false
+
+        let fallbackSize = pendingPreLaunchViewport?.size ?? hostWindow?.bounds.size ?? UIScreen.main.bounds.size
+        let fallbackScale = pendingPreLaunchViewport?.scale ?? hostWindow?.screen.scale ?? UIScreen.main.scale
+        startSessionWithFreshestViewport(fallbackSize: fallbackSize, fallbackScale: fallbackScale)
+    }
+
+    private func startSessionWithFreshestViewport(fallbackSize: CGSize, fallbackScale: CGFloat) {
+        // Prefer the freshest full display-surface bounds observed while checking lock state.
+        let fresh = initialViewportCoordinator.resolvedViewportForResumeOrReconnect(
+            fallbackWindowSize: hostWindow?.bounds.size ?? fallbackSize,
+            fallbackScale: hostWindow?.screen.scale ?? fallbackScale
+        )
+        session.start(
+            initialViewportSizePoints: fresh?.size ?? fallbackSize,
+            scale: fresh?.scale ?? fallbackScale
+        )
     }
 
     private func reconnectWithUnlockGate() {

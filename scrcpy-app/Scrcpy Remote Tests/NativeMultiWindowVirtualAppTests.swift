@@ -2446,4 +2446,234 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(swipeStart == CGPoint(x: 540, y: 2106))
         #expect(swipeEnd == CGPoint(x: 540, y: 468))
     }
+
+    @Test func adbClientConnect_fastRejectsUnreachableBlackholeIPWithoutStallingCommandLock() async {
+        // 1. Verify target parser covers IPv4, bracketed IPv6, hostname, and implicit 5555 port
+        var parsedHost: NSString? = nil
+        var parsedPort: Int32 = 0
+        #expect(ADBClient.parseConnectTarget("192.168.1.217:5555", host: &parsedHost, port: &parsedPort) == true)
+        #expect(parsedHost == "192.168.1.217" && parsedPort == 5555)
+
+        parsedHost = nil; parsedPort = 0
+        #expect(ADBClient.parseConnectTarget("[fd9a:9db2:368b::1]:37123", host: &parsedHost, port: &parsedPort) == true)
+        #expect(parsedHost == "fd9a:9db2:368b::1" && parsedPort == 37123)
+
+        parsedHost = nil; parsedPort = 0
+        #expect(ADBClient.parseConnectTarget("redmi-k90.local", host: &parsedHost, port: &parsedPort) == true)
+        #expect(parsedHost == "redmi-k90.local" && parsedPort == 5555)
+
+        // 2. Pick a guaranteed non-loopback unreachable target that local VPN/TUN proxies will NOT
+        // synthesize a fake TCP ACK for: prefer this device's own non-loopback LAN IPv4 on port 1
+        // (immediate kernel ECONNREFUSED on-interface), falling back to an unresolvable `.invalid` host.
+        let unreachableTarget: String = {
+            var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+            if getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr {
+                defer { freeifaddrs(first) }
+                var ptr: UnsafeMutablePointer<ifaddrs>? = first
+                while let cur = ptr {
+                    defer { ptr = cur.pointee.ifa_next }
+                    let flags = Int32(cur.pointee.ifa_flags)
+                    let isUp = (flags & IFF_UP) != 0
+                    let isLoopback = (flags & IFF_LOOPBACK) != 0
+                    guard isUp, !isLoopback, let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else {
+                        continue
+                    }
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: hostBuf)
+                        if !ip.isEmpty && !ip.hasPrefix("127.") {
+                            return "\(ip):1"
+                        }
+                    }
+                }
+            }
+            return "unreachable-adb-target.invalid:5555"
+        }()
+
+        // 3. Direct lock-free pre-probe rejects unreachable target promptly and allows loopback
+        var probeErr: Int32 = 0
+        #expect(ADBClient.preProbeTCPReachable(forTarget: unreachableTarget, timeoutMs: 800, errorCode: &probeErr) == false)
+        #expect(probeErr != 0)
+        #expect(ADBClient.preProbeTCPReachable(forTarget: "127.0.0.1:5555", timeoutMs: 200, errorCode: nil) == true)
+
+        // 4. `executeADBCommand(["connect", unreachableTarget])` fast-rejects BEFORE taking `commandLock`
+        //    and never stalls a concurrent `adb devices` call.
+        let adb = ADBClient.shared()
+        _ = adb.ensureADBLaunched()
+
+        let start = CFAbsoluteTimeGetCurrent()
+        async let connectOutcome: (output: String, elapsed: Double) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                var rc: Int32 = -1
+                let out = adb.executeADBCommand(["connect", unreachableTarget], returnCode: &rc) ?? ""
+                let dt = CFAbsoluteTimeGetCurrent() - t0
+                continuation.resume(returning: (out, dt))
+            }
+        }
+
+        let devicesElapsed: Double = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                var rc: Int32 = -1
+                _ = adb.executeADBCommand(["devices"], returnCode: &rc)
+                continuation.resume(returning: CFAbsoluteTimeGetCurrent() - t0)
+            }
+        }
+
+        let result = await connectOutcome
+        let totalElapsed = CFAbsoluteTimeGetCurrent() - start
+
+        #expect(result.output.lowercased().contains("unable to connect"))
+        #expect(result.output.lowercased().contains("pre-probe"))
+        #expect(result.elapsed < 3.0)
+        #expect(totalElapsed < 3.5)
+        #expect(devicesElapsed < 0.8)
+    }
+
+    @Test @MainActor func deviceUnlockCoordinator_hardTimeoutFailsOpenAndResetsCheckingState() async {
+        let suiteName = "com.scrcpy.test.unlocktimeout.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        let prefs = MultiWindowPreferencesStore(userDefaults: ud)
+        prefs.checkDeviceUnlockBeforeLaunch = true
+
+        let stalledCoord = DeviceUnlockCoordinator(
+            prefs: prefs,
+            probeLockState: { _ in
+                // Simulate a non-cooperative 10s stall inside lock probe
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                return .locked
+            },
+            wakeScreen: { _ in },
+            encoderReleaseGraceNanoseconds: 0,
+            probeHardTimeoutSeconds: 0.25
+        )
+
+        var proceeded = false
+        let start = CFAbsoluteTimeGetCurrent()
+        stalledCoord.requestLaunch(
+            serial: "192.0.2.254:5555",
+            deviceDisplayName: "REDMI K90 Ultra",
+            appTitle: "WeChat"
+        ) {
+            proceeded = true
+        }
+
+        // Checking state flips true immediately while probe is in flight
+        #expect(stalledCoord.isCheckingLockState == true)
+
+        // Wait up to 1.2s for the 0.25s hard timeout to fire and fail open
+        let deadline = CFAbsoluteTimeGetCurrent() + 1.2
+        while !proceeded && CFAbsoluteTimeGetCurrent() < deadline {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        #expect(proceeded == true)
+        #expect(elapsed < 1.0)
+        #expect(stalledCoord.isCheckingLockState == false)
+        #expect(stalledCoord.activeSheetRequest == nil)
+    }
+
+    @Test func androidLockStateProbe_usesLightweightWindowPolicyCommandAndParsesHyperOSOutputs() {
+        let cmd = AndroidLockStateProbe.combinedProbeShellCommand
+        #expect(cmd.contains("dumpsys window policy 2>/dev/null"))
+        #expect(!cmd.contains("dumpsys window 2>/dev/null"))
+        #expect(cmd.contains("dumpsys trust 2>/dev/null"))
+        #expect(cmd.contains("dumpsys power 2>/dev/null"))
+
+        // HyperOS Android 17 window policy output (locked while awake)
+        let hyperOSPolicyLocked = """
+            mShowingLockscreen=true mDreamingLockscreen=false
+            isStatusBarKeyguard=true
+        ---TRUST---
+            User "Owner" (id=0): deviceLocked=1
+        ---POWER---
+            mWakefulness=Awake
+        """
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: hyperOSPolicyLocked) == .locked)
+
+        // HyperOS Android 17 window policy output (unlocked)
+        let hyperOSPolicyUnlocked = """
+            mShowingLockscreen=false mDreamingLockscreen=false
+            isStatusBarKeyguard=false
+        ---TRUST---
+            User "Owner" (id=0): deviceLocked=0
+        ---POWER---
+            mWakefulness=Awake
+        """
+        #expect(AndroidLockStateProbe.parseLockState(fromCombinedOutput: hyperOSPolicyUnlocked) == .unlocked)
+    }
+
+    @Test func deviceAppLauncherSerialPolicy_doesNotLeakUnverifiedStalePrimaryIP() {
+        // Offline stale primary IP must NOT seed `resolvedSerial` or activate `DeviceControlCenterBar`
+        let offlineInitial = DeviceAppLauncherSerialPolicy.initialCachedSerial(
+            host: "192.168.1.217",
+            port: "5555",
+            isTransportOnline: { _ in false }
+        )
+        #expect(offlineInitial.isEmpty)
+        #expect(
+            DeviceAppLauncherSerialPolicy.shouldReuseCachedSerial(
+                "192.168.1.217:5555",
+                isTransportOnline: { _ in false }
+            ) == false
+        )
+
+        // Only an already-verified online local ADB transport is seeded/reused immediately
+        let onlineInitial = DeviceAppLauncherSerialPolicy.initialCachedSerial(
+            host: "192.168.1.128",
+            port: "5555",
+            isTransportOnline: { $0 == "192.168.1.128:5555" }
+        )
+        #expect(onlineInitial == "192.168.1.128:5555")
+        #expect(
+            DeviceAppLauncherSerialPolicy.shouldReuseCachedSerial(
+                "192.168.1.128:5555",
+                isTransportOnline: { $0 == "192.168.1.128:5555" }
+            ) == true
+        )
+        #expect(
+            DeviceAppLauncherSerialPolicy.shouldReuseCachedSerial(
+                "",
+                isTransportOnline: { _ in true }
+            ) == false
+        )
+    }
+
+    @Test func adbDiscovery_matchesAltdbServiceNameAcrossDHCPIPChanges() {
+        // Saved REDMI K90 Ultra card whose primary host is stale DHCP IP 192.168.1.217:5555,
+        // with persisted `altdb-*` mDNS service name.
+        let session = ScrcpySessionModel(host: "adb://192.168.1.217", port: "5555", sessionName: "REDMI K90 Ultra")
+        session.discoveryServiceName = "altdb-636ae8595e4f674b46adb0a4f7e64bd3"
+        session.deviceCanonicalKey = "serial:83f20d22"
+
+        // Device later renews DHCP to a brand-new IP 192.168.1.199:5555 with empty TXT record.
+        let rotatedAltdb = DiscoveredADBService(
+            kind: .tlsConnect,
+            serviceName: "altdb-636ae8595e4f674b46adb0a4f7e64bd3",
+            host: "192.168.1.199",
+            port: 5555,
+            txtRecord: [:],
+            discoveredAt: Date()
+        )
+        // Unrelated other phone with conflicting canonical serial must NOT match.
+        let otherPhone = DiscoveredADBService(
+            kind: .tlsConnect,
+            serviceName: "adb-64482d3d-PoDkSR",
+            host: "192.168.1.223",
+            port: 34191,
+            txtRecord: ["serial": "64482d3d"],
+            discoveredAt: Date()
+        )
+
+        let matched = ADBDiscoveryService.matchDiscoveredEndpoints(
+            for: session,
+            services: [otherPhone, rotatedAltdb]
+        )
+        #expect(matched.count == 1)
+        #expect(matched.first?.formattedSerial == "192.168.1.199:5555")
+        #expect(matched.first?.source == .mdnsTLS)
+    }
 }

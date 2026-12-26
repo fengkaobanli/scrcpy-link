@@ -396,6 +396,37 @@ public final class RemoteAppListCacheStore {
     }
 }
 
+// MARK: - Launcher Serial Resolution Guard (Prevents Stale Primary IP Leakage)
+
+public enum DeviceAppLauncherSerialPolicy {
+    /// Returns the initial serial ONLY when the local ADB daemon already holds an online transport
+    /// for `host:port`; otherwise returns `""` so cached app lists never feed an unverified/stale
+    /// primary IP into `DeviceControlCenterBar` or `openInNewWindow`.
+    public static func initialCachedSerial(
+        host: String,
+        port: String,
+        isTransportOnline: ((String) -> Bool)? = nil
+    ) -> String {
+        let candidate = DeviceEndpointAddress.formatSerial(host: host, port: port)
+        let check = isTransportOnline ?? { DeviceEndpointResolver.isLocalADBTransportOnline(serial: $0) }
+        guard !candidate.isEmpty, check(candidate) else {
+            return ""
+        }
+        return candidate
+    }
+
+    /// Only reuses a cached launcher serial when it is non-empty AND verified online in local ADB.
+    public static func shouldReuseCachedSerial(
+        _ cachedSerial: String,
+        isTransportOnline: ((String) -> Bool)? = nil
+    ) -> Bool {
+        let trimmed = cachedSerial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let check = isTransportOnline ?? { DeviceEndpointResolver.isLocalADBTransportOnline(serial: $0) }
+        return check(trimmed)
+    }
+}
+
 // MARK: - DeviceAppLauncherView
 
 public struct DeviceAppLauncherView: View {
@@ -688,12 +719,12 @@ public struct DeviceAppLauncherView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if !isSwitchMode && demoApps == nil {
-                    DeviceControlCenterBar(serial: activeSerial) { pkg, appName in
+                    DeviceControlCenterBar(serial: resolvedSerial) { pkg, appName in
                         let target = resolvedAppsWithAliases.first(where: { $0.packageName == pkg && $0.userId == 0 })
                             ?? RemoteAndroidApp(packageName: pkg, displayName: appName, isSystemApp: false)
                         openInNewWindow(target, forceStop: forceReopenInVirtualDisplay)
                     }
-                    .id(activeSerial)
+                    .id(resolvedSerial)
                 }
 
                 if supportsMultiWindow && !isSwitchMode && !dragTipDismissed {
@@ -1163,10 +1194,13 @@ public struct DeviceAppLauncherView: View {
     // MARK: - Actions & Multi-User + Real Labels + APK Path Discovery
 
     private func makePayload(for app: RemoteAndroidApp, forceStop: Bool? = nil) -> VirtualAppWindowPayload {
-        VirtualAppWindowPayload(
+        let parsedResolved = resolvedSerial.isEmpty ? nil : DeviceEndpointAddress.parseEndpointString(resolvedSerial)
+        let payloadHost = parsedResolved?.host ?? host
+        let payloadPort = parsedResolved.map { String($0.port) } ?? port
+        return VirtualAppWindowPayload(
             sessionID: sessionID,
-            host: host,
-            port: port,
+            host: payloadHost,
+            port: payloadPort,
             packageName: app.packageName,
             appLabel: app.displayName,
             deviceDisplayName: deviceDisplayName,
@@ -1213,7 +1247,7 @@ public struct DeviceAppLauncherView: View {
 
         Task { @MainActor in
             let effectiveSerial: String
-            if !cachedSerial.isEmpty {
+            if DeviceAppLauncherSerialPolicy.shouldReuseCachedSerial(cachedSerial) {
                 effectiveSerial = cachedSerial
             } else {
                 effectiveSerial = await DeviceUnlockCoordinator.resolveEffectiveSerial(
@@ -1223,7 +1257,7 @@ public struct DeviceAppLauncherView: View {
                     deviceDisplayName: capturedDeviceName,
                     useTailscale: capturedUseTailscale
                 )
-                if resolvedSerial.isEmpty {
+                if !effectiveSerial.isEmpty && resolvedSerial != effectiveSerial {
                     resolvedSerial = effectiveSerial
                 }
             }
@@ -1271,10 +1305,13 @@ public struct DeviceAppLauncherView: View {
             if !forceRefresh && RemoteAppListCacheStore.shared.isFresh(cached) {
                 isLoading = false
                 if resolvedSerial.isEmpty {
-                    resolvedSerial = DeviceEndpointAddress.formatSerial(host: host, port: port)
+                    let verifiedInitial = DeviceAppLauncherSerialPolicy.initialCachedSerial(host: host, port: port)
+                    if !verifiedInitial.isEmpty {
+                        resolvedSerial = verifiedInitial
+                    }
                 }
-                // Even when app list cache is fresh, still resolve rotated wireless ADB ports
-                // in the background so `DeviceControlCenterBar` connects to the live serial.
+                // Even when app list cache is fresh, resolve the live reachable wireless/LAN ADB endpoint
+                // in the background BEFORE activating `DeviceControlCenterBar` on an unverified primary IP.
                 let capturedID = sessionID
                 let capturedH = host
                 let capturedP = port

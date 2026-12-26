@@ -31,9 +31,11 @@ public enum AndroidDeviceLockState: Equatable, Sendable {
 }
 
 public enum AndroidLockStateProbe {
-    /// Single combined shell command querying window keyguard, trust lock, and power wakefulness.
+    /// Single combined shell command querying lightweight window policy keyguard, trust lock, and power wakefulness.
+    /// Uses `dumpsys window policy` (instead of full multi-MB `dumpsys window`) so HyperOS / Android 15–17
+    /// responds in tens of milliseconds without hitting socket read timeouts.
     public static let combinedProbeShellCommand: String =
-        "dumpsys window 2>/dev/null | grep -E 'mDreamingLockscreen=|isStatusBarKeyguard=|mShowingLockscreen=|mShowingKeyguard=|isKeyguardShowing=' | head -n 10; " +
+        "dumpsys window policy 2>/dev/null | grep -E 'mDreamingLockscreen=|isStatusBarKeyguard=|mShowingLockscreen=|mShowingKeyguard=|isKeyguardShowing=' | head -n 10; " +
         "echo '---TRUST---'; " +
         "dumpsys trust 2>/dev/null | grep -E 'deviceLocked=|mShowingKeyguard|locked=|user=0' | head -n 8; " +
         "echo '---POWER---'; " +
@@ -225,15 +227,24 @@ public enum AndroidLockStateProbe {
         command: String,
         timeoutSeconds: Double = 1.5
     ) -> String? {
-        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: timeoutSeconds) else {
+        let clampedTimeout = max(0.2, timeoutSeconds)
+        let deadline = CFAbsoluteTimeGetCurrent() + clampedTimeout
+        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: clampedTimeout) else {
             return nil
         }
         defer { sock.close() }
         do {
             try sock.switchTransport(serial: serial)
+            let beforeSendRemaining = deadline - CFAbsoluteTimeGetCurrent()
+            guard beforeSendRemaining > 0.02 else { return nil }
+            sock.setReadTimeout(seconds: beforeSendRemaining)
             try sock.sendADBRequest("shell:\(command)")
             var collected = Data()
-            while let chunk = sock.readChunk(maxBytes: 2048) {
+            while true {
+                let remaining = deadline - CFAbsoluteTimeGetCurrent()
+                guard remaining > 0.02 else { break }
+                sock.setReadTimeout(seconds: remaining)
+                guard let chunk = sock.readChunk(maxBytes: 2048) else { break }
                 collected.append(chunk)
                 if collected.count > 16_384 { break }
             }
@@ -830,6 +841,28 @@ public final class NativeMainDisplayUnlockSession: ObservableObject, NativeDispl
 
 // MARK: - 3. Per-Device Deduplicating Pre-Launch Unlock Coordinator
 
+private final class HardTimeoutContinuationBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private var continuation: CheckedContinuation<T, Never>?
+
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+
+    func resumeOnce(_ value: T) {
+        lock.lock()
+        guard !resumed, let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        resumed = true
+        continuation = nil
+        lock.unlock()
+        cont.resume(returning: value)
+    }
+}
+
 @MainActor
 public final class DeviceUnlockCoordinator: ObservableObject {
     public static let shared = DeviceUnlockCoordinator()
@@ -857,23 +890,54 @@ public final class DeviceUnlockCoordinator: ObservableObject {
         let action: @MainActor () -> Void
     }
 
+    public static let defaultHardTimeoutSeconds: TimeInterval = 3.0
+
     private var pendingQueues: [String: [PendingEntry]] = [:]
     private var activeRequestsByDevice: [String: ActiveUnlockRequest] = [:]
+    private var inFlightLockCheckCount: Int = 0
     private let prefs: MultiWindowPreferencesStore
     private let probeLockState: LockProbeClosure
     private let wakeScreen: WakeScreenClosure
     private let encoderReleaseGraceNanoseconds: UInt64
+    private let probeHardTimeoutSeconds: TimeInterval
 
     public init(
         prefs: MultiWindowPreferencesStore = .shared,
         probeLockState: @escaping LockProbeClosure = DeviceUnlockCoordinator.defaultProbeLockState,
         wakeScreen: @escaping WakeScreenClosure = DeviceUnlockCoordinator.defaultWakeScreen,
-        encoderReleaseGraceNanoseconds: UInt64 = 200_000_000
+        encoderReleaseGraceNanoseconds: UInt64 = 200_000_000,
+        probeHardTimeoutSeconds: TimeInterval = DeviceUnlockCoordinator.defaultHardTimeoutSeconds
     ) {
         self.prefs = prefs
         self.probeLockState = probeLockState
         self.wakeScreen = wakeScreen
         self.encoderReleaseGraceNanoseconds = encoderReleaseGraceNanoseconds
+        self.probeHardTimeoutSeconds = max(0.1, probeHardTimeoutSeconds)
+    }
+
+    /// Runs `operation` with a strict wall-clock hard timeout that immediately resumes with `fallback`
+    /// even if `operation` blocks inside a non-cancellable C/GCD call.
+    public static func withHardTimeout<T: Sendable>(
+        seconds: TimeInterval,
+        fallback: T,
+        operation: @escaping @Sendable () async -> T
+    ) async -> T {
+        let clampedSeconds = max(0.05, seconds)
+        return await withCheckedContinuation { continuation in
+            let box = HardTimeoutContinuationBox(continuation)
+            let timerItem = DispatchWorkItem {
+                box.resumeOnce(fallback)
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + clampedSeconds,
+                execute: timerItem
+            )
+            Task {
+                let result = await operation()
+                timerItem.cancel()
+                box.resumeOnce(result)
+            }
+        }
     }
 
     public static func normalizedDeviceKey(forSerial serial: String) -> String {
@@ -908,34 +972,81 @@ public final class DeviceUnlockCoordinator: ObservableObject {
     }
 
     public static func defaultProbeLockState(serial: String) async -> AndroidDeviceLockState {
-        await withCheckedContinuation { continuation in
+        let trimmedSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSerial.isEmpty else { return .unknown }
+        let startedAt = CFAbsoluteTimeGetCurrent()
+
+        let launchInfo: (launched: Bool, listenPort: Int, hitTransport: Bool) = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let adb = ADBClient.shared()
                 guard adb.ensureADBLaunched() else {
-                    continuation.resume(returning: .unknown)
+                    continuation.resume(returning: (false, 0, false))
                     return
                 }
                 let listenPort = Int(adb.listenPort)
                 guard listenPort > 0 else {
-                    continuation.resume(returning: .unknown)
+                    continuation.resume(returning: (false, 0, false))
                     return
                 }
-
-                // Quick lock-free reachability check; if offline, perform a single connect before probing.
                 var reachable = false
-                if let probeSock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 1.2) {
+                if let probeSock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 1.0) {
                     defer { probeSock.close() }
-                    reachable = (try? probeSock.switchTransport(serial: serial)) != nil
+                    reachable = (try? probeSock.switchTransport(serial: trimmedSerial)) != nil
                 }
-                if !reachable {
-                    var rc: Int32 = -1
-                    _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
-                }
-
-                let state = AndroidLockStateProbe.probe(serial: serial, listenPort: listenPort, timeoutSeconds: 1.5)
-                continuation.resume(returning: state)
+                continuation.resume(returning: (true, listenPort, reachable))
             }
         }
+
+        guard launchInfo.launched, launchInfo.listenPort > 0 else {
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+            NSLog("🔒 [LockProbe] serial=%@ hitTransport=false state=unknown(adbNotReady) elapsedMs=%.0f", trimmedSerial, elapsedMs)
+            return .unknown
+        }
+
+        if !launchInfo.hitTransport {
+            // Lock-free TCP pre-probe before touching ADB connect so an unreachable/stale IP
+            // never blocks `ADBClient.commandLock`.
+            if let parsed = DeviceEndpointAddress.parseEndpointString(trimmedSerial) {
+                let lowerHost = parsed.host.lowercased()
+                let isLoopback = lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1" || lowerHost.hasPrefix("127.")
+                if !isLoopback {
+                    let rtt = await DeviceEndpointResolver.probeTCPReachabilityAsync(
+                        host: parsed.host,
+                        port: parsed.port,
+                        timeoutSeconds: 1.0
+                    )
+                    guard rtt != nil else {
+                        let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+                        NSLog("🔒 [LockProbe] serial=%@ hitTransport=false state=unknown(tcpUnreachable) elapsedMs=%.0f", trimmedSerial, elapsedMs)
+                        return .unknown
+                    }
+                }
+            }
+
+            let connectOutcome = await DeviceEndpointResolver.connectAndVerifyADB(serial: trimmedSerial, timeout: 2.0)
+            guard case .connected = connectOutcome else {
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+                NSLog("🔒 [LockProbe] serial=%@ hitTransport=false state=unknown(connectFailed) elapsedMs=%.0f", trimmedSerial, elapsedMs)
+                return .unknown
+            }
+        }
+
+        let listenPort = launchInfo.listenPort
+        let state: AndroidDeviceLockState = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = AndroidLockStateProbe.probe(serial: trimmedSerial, listenPort: listenPort, timeoutSeconds: 1.5)
+                continuation.resume(returning: result)
+            }
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+        NSLog(
+            "🔒 [LockProbe] serial=%@ hitTransport=%@ state=%@ elapsedMs=%.0f",
+            trimmedSerial,
+            launchInfo.hitTransport ? "true" : "false",
+            String(describing: state),
+            elapsedMs
+        )
+        return state
     }
 
     public static func defaultWakeScreen(serial: String) async {
@@ -950,18 +1061,36 @@ public final class DeviceUnlockCoordinator: ObservableObject {
         }
     }
 
-    /// Evaluates whether a device is locked (handling `.asleepNoLock` silent wakeup + 180ms re-check).
+    /// Evaluates whether a device is locked (handling `.asleepNoLock` silent wakeup + 180ms re-check),
+    /// guarded by a strict wall-clock hard timeout (default 3.0s) that fails open (`.unknown`).
     public func evaluateLockStateWithSilentWake(serial: String) async -> AndroidDeviceLockState {
-        let initial = await probeLockState(serial)
-        switch initial {
-        case .unlocked, .unknown, .locked:
-            return initial
-        case .asleepNoLock:
-            await wakeScreen(serial)
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            let rechecked = await probeLockState(serial)
-            return rechecked == .locked ? .locked : .unlocked
+        let probeFn = self.probeLockState
+        let wakeFn = self.wakeScreen
+        let timeoutSec = self.probeHardTimeoutSeconds
+        let startedAt = CFAbsoluteTimeGetCurrent()
+
+        let sentinel: AndroidDeviceLockState? = await Self.withHardTimeout(
+            seconds: timeoutSec,
+            fallback: nil
+        ) {
+            let initial = await probeFn(serial)
+            switch initial {
+            case .unlocked, .unknown, .locked:
+                return initial
+            case .asleepNoLock:
+                await wakeFn(serial)
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                let rechecked = await probeFn(serial)
+                return rechecked == .locked ? .locked : .unlocked
+            }
         }
+
+        if let resolved = sentinel {
+            return resolved
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+        NSLog("⏱️ [LockProbe] Hard timeout (%.1fs) for serial=%@ elapsedMs=%.0f; fail-open (.unknown)", timeoutSec, serial, elapsedMs)
+        return .unknown
     }
 
     /// Launcher-level pre-launch gate: deduplicates concurrent launches per `serial`.
@@ -996,11 +1125,18 @@ public final class DeviceUnlockCoordinator: ObservableObject {
             return
         }
 
+        inFlightLockCheckCount += 1
         isCheckingLockState = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let lockState = await self.evaluateLockStateWithSilentWake(serial: serial)
-            self.isCheckingLockState = false
+            let lockState: AndroidDeviceLockState
+            do {
+                defer {
+                    self.inFlightLockCheckCount = max(0, self.inFlightLockCheckCount - 1)
+                    self.isCheckingLockState = self.inFlightLockCheckCount > 0
+                }
+                lockState = await self.evaluateLockStateWithSilentWake(serial: serial)
+            }
 
             guard lockState == .locked else {
                 proceed()

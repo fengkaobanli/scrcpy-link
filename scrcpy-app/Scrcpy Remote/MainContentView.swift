@@ -554,10 +554,11 @@ struct MainContentView: View {
                     // or Split View to spawn independent windows!
                     .navigationDestination(isPresented: $isAppLauncherPushed) {
                         if let item = appLauncherSession {
+                            let preferred = item.sessionModel.preferredDisplayEndpoint
                             DeviceAppLauncherView(
                                 sessionID: item.sessionModel.id,
-                                host: item.sessionModel.hostReal,
-                                port: item.sessionModel.port,
+                                host: preferred?.host ?? item.sessionModel.hostReal,
+                                port: preferred.map { String($0.port) } ?? item.sessionModel.port,
                                 deviceDisplayName: item.title,
                                 useTailscale: item.sessionModel.useTailscale,
                                 mode: .multiWindowLauncher,
@@ -749,11 +750,12 @@ struct MainContentView: View {
                             .adaptiveIPadSheetSizing()
                     }
                     .sheet(item: $appLauncherSession) { item in
+                        let preferred = item.sessionModel.preferredDisplayEndpoint
                         NavigationView {
                             DeviceAppLauncherView(
                                 sessionID: item.sessionModel.id,
-                                host: item.sessionModel.hostReal,
-                                port: item.sessionModel.port,
+                                host: preferred?.host ?? item.sessionModel.hostReal,
+                                port: preferred.map { String($0.port) } ?? item.sessionModel.port,
                                 deviceDisplayName: item.title,
                                 useTailscale: item.sessionModel.useTailscale,
                                 mode: .multiWindowLauncher,

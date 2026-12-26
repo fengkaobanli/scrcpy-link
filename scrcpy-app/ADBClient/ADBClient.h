@@ -52,6 +52,15 @@ typedef void (^ADBClientCallback)(NSString * _Nullable output, int returnCode);
 // Decode raw ADB C buffer into a valid NSString without returning nil on stray non-UTF8 bytes
 + (NSString *)lossyUTF8StringFromBytes:(const char *)bytes length:(size_t)length;
 
+// Lock-free parser & non-blocking POSIX TCP reachability pre-probe for `adb connect` targets
+// (supports IPv4, bracketed/bare IPv6, and hostnames; never acquires `commandLock`).
++ (BOOL)parseConnectTarget:(NSString *)target
+                      host:(NSString * _Nullable * _Nullable)outHost
+                      port:(int * _Nullable)outPort;
++ (BOOL)preProbeTCPReachableForTarget:(NSString *)target
+                            timeoutMs:(int)timeoutMs
+                            errorCode:(int * _Nullable)outErrorCode;
+
 // Execute ADB Command sync
 - (NSString *)executeADBCommand:(NSArray <NSString *>*)commands returnCode:(int * __nullable)returnCode;
 

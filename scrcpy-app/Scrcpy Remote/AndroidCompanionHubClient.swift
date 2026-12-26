@@ -518,10 +518,20 @@ public final class AndroidCompanionHubClient: ObservableObject {
     }
 
     /// Ensures the local ADB daemon has an active transport for `serial` before probing Companion.
+    /// Pre-probes TCP reachability lock-free before invoking `adb connect` so a stale/offline IP
+    /// never enters `ADBClient.commandLock`.
     private nonisolated static func ensureADBTransportConnected(serial: String, timeoutSeconds: TimeInterval = 3.5) {
         guard !serial.isEmpty else { return }
         if DeviceEndpointResolver.isLocalADBTransportOnline(serial: serial) {
             return
+        }
+        if let parsed = DeviceEndpointAddress.parseEndpointString(serial) {
+            let lowerHost = parsed.host.lowercased()
+            let isLoopback = lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1" || lowerHost.hasPrefix("127.")
+            if !isLoopback,
+               DeviceEndpointResolver.probeTCPReachabilitySync(host: parsed.host, port: parsed.port, timeoutSeconds: 1.0) == nil {
+                return
+            }
         }
         let sem = DispatchSemaphore(value: 0)
         ADBClient.shared().executeADBCommandAsync(["connect", serial]) { _, _ in

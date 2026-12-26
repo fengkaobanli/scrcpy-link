@@ -11,9 +11,181 @@
 #import <arpa/inet.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <netdb.h>
 #import <poll.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
+
+// Parses an ADB connect target ("192.168.1.10:5555", "[fe80::1]:37123", "host.local:5555",
+// or bare "192.168.1.10" defaulting to port 5555) into host + port.
+static BOOL ADBParseConnectHostAndPort(NSString *rawTarget, NSString **outHost, int *outPort)
+{
+    if (rawTarget.length == 0) {
+        return NO;
+    }
+    NSString *trimmed = [rawTarget stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        return NO;
+    }
+
+    NSString *host = nil;
+    int port = 5555;
+
+    if ([trimmed hasPrefix:@"["]) {
+        NSRange closeBracket = [trimmed rangeOfString:@"]"];
+        if (closeBracket.location == NSNotFound || closeBracket.location <= 1) {
+            return NO;
+        }
+        host = [trimmed substringWithRange:NSMakeRange(1, closeBracket.location - 1)];
+        NSUInteger afterIdx = closeBracket.location + 1;
+        if (afterIdx < trimmed.length) {
+            NSString *rem = [trimmed substringFromIndex:afterIdx];
+            if (![rem hasPrefix:@":"]) {
+                return NO;
+            }
+            NSString *portStr = [rem substringFromIndex:1];
+            int parsed = portStr.intValue;
+            if (parsed < 1 || parsed > 65535) {
+                return NO;
+            }
+            port = parsed;
+        }
+    } else {
+        NSRange firstColon = [trimmed rangeOfString:@":"];
+        NSRange lastColon = [trimmed rangeOfString:@":" options:NSBackwardsSearch];
+        if (firstColon.location == NSNotFound) {
+            host = trimmed;
+            port = 5555;
+        } else if (firstColon.location == lastColon.location) {
+            host = [trimmed substringToIndex:lastColon.location];
+            NSString *portStr = [trimmed substringFromIndex:lastColon.location + 1];
+            int parsed = portStr.intValue;
+            if (parsed < 1 || parsed > 65535) {
+                return NO;
+            }
+            port = parsed;
+        } else {
+            // Bare IPv6 literal without brackets (default ADB port 5555)
+            host = trimmed;
+            port = 5555;
+        }
+    }
+
+    host = [host stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (host.length == 0) {
+        return NO;
+    }
+    // Strip IPv6 scope ID if present (e.g. fe80::1%en0)
+    NSRange percent = [host rangeOfString:@"%"];
+    if (percent.location != NSNotFound && [host containsString:@":"]) {
+        host = [host substringToIndex:percent.location];
+    }
+    if (host.length == 0) {
+        return NO;
+    }
+    if (outHost) { *outHost = host; }
+    if (outPort) { *outPort = port; }
+    return YES;
+}
+
+static BOOL ADBIsLoopbackHost(NSString *host)
+{
+    NSString *lower = host.lowercaseString;
+    return [lower isEqualToString:@"127.0.0.1"] ||
+           [lower isEqualToString:@"localhost"] ||
+           [lower isEqualToString:@"::1"] ||
+           [lower hasPrefix:@"127."];
+}
+
+// Lock-free non-blocking POSIX TCP reachability pre-probe (IPv4, IPv6, hostname) run BEFORE
+// acquiring `self.commandLock` so blackholed/offline IPs never poison the global ADB lock
+// for the 75-second iOS kernel TCP SYN timeout.
+static BOOL ADBProbeTCPReachable(NSString *host, int port, int timeoutMs, int *outErrno)
+{
+    if (outErrno) { *outErrno = ETIMEDOUT; }
+    if (host.length == 0 || port < 1 || port > 65535) {
+        if (outErrno) { *outErrno = EINVAL; }
+        return NO;
+    }
+
+    char portBuf[16];
+    snprintf(portBuf, sizeof(portBuf), "%d", port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    int gaiErr = getaddrinfo(host.UTF8String, portBuf, &hints, &res);
+    if (gaiErr != 0 || res == NULL) {
+        if (outErrno) { *outErrno = EHOSTUNREACH; }
+        return NO;
+    }
+
+    int clampedTimeoutMs = timeoutMs < 100 ? 100 : (timeoutMs > 5000 ? 5000 : timeoutMs);
+    int lastErr = ETIMEDOUT;
+    BOOL reachable = NO;
+
+    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) {
+            lastErr = errno;
+            continue;
+        }
+        int noSigPipe = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+            lastErr = errno;
+            close(fd);
+            continue;
+        }
+
+        int rc = connect(fd, p->ai_addr, p->ai_addrlen);
+        if (rc == 0) {
+            reachable = YES;
+            close(fd);
+            break;
+        }
+        if (errno != EINPROGRESS) {
+            lastErr = errno;
+            close(fd);
+            continue;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+
+        int pollRC = 0;
+        do {
+            pollRC = poll(&pfd, 1, clampedTimeoutMs);
+        } while (pollRC < 0 && errno == EINTR);
+
+        if (pollRC > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
+                reachable = YES;
+                close(fd);
+                break;
+            }
+            lastErr = soErr != 0 ? soErr : ECONNREFUSED;
+        } else if (pollRC == 0) {
+            lastErr = ETIMEDOUT;
+        } else {
+            lastErr = errno;
+        }
+        close(fd);
+    }
+
+    freeaddrinfo(res);
+    if (outErrno) { *outErrno = reachable ? 0 : lastErr; }
+    return reachable;
+}
 
 // C++-exception-safe wrapper around adb_commandline_porting. Defined in
 // porting/src/adb-safe-porting.cpp; catches std::system_error from
@@ -500,8 +672,71 @@ static NSString *g_persistentHomeString = nil;
     NSLog(@"ADB home directory set to: %@", adbHome);
 }
 
++ (BOOL)parseConnectTarget:(NSString *)target
+                      host:(NSString * _Nullable * _Nullable)outHost
+                      port:(int * _Nullable)outPort
+{
+    return ADBParseConnectHostAndPort(target, outHost, outPort);
+}
+
++ (BOOL)preProbeTCPReachableForTarget:(NSString *)target
+                            timeoutMs:(int)timeoutMs
+                            errorCode:(int * _Nullable)outErrorCode
+{
+    NSString *host = nil;
+    int port = 0;
+    if (!ADBParseConnectHostAndPort(target, &host, &port)) {
+        if (outErrorCode) { *outErrorCode = EINVAL; }
+        return NO;
+    }
+    if (ADBIsLoopbackHost(host)) {
+        if (outErrorCode) { *outErrorCode = 0; }
+        return YES;
+    }
+    return ADBProbeTCPReachable(host, port, timeoutMs, outErrorCode);
+}
+
+// Fast-rejects unreachable non-loopback `adb connect` targets BEFORE touching `commandLock`
+// (or even waiting on `ensureADBLaunched`), returning a standard ADB-formatted failure string.
+- (NSString * _Nullable)fastRejectUnreachableConnectIfNeeded:(NSArray<NSString *> *)commands
+                                                  returnCode:(int * _Nullable)returnCode
+{
+    if (commands.count < 2 || ![commands[0] isEqualToString:@"connect"]) {
+        return nil;
+    }
+    NSString *target = [NSString stringWithFormat:@"%@", commands[1]];
+    NSString *probeHost = nil;
+    int probePort = 0;
+    if (!ADBParseConnectHostAndPort(target, &probeHost, &probePort) || ADBIsLoopbackHost(probeHost)) {
+        return nil;
+    }
+    int probeErr = 0;
+    if (!ADBProbeTCPReachable(probeHost, probePort, 1200, &probeErr)) {
+        const char *errText = (probeErr != 0) ? strerror(probeErr) : "Operation timed out";
+        NSString *msg = [NSString stringWithFormat:@"unable to connect to %@: %s (TCP pre-probe failed)\n",
+                         target, errText];
+        NSLog(@"⚡ [ADBClient] Fast-rejected unreachable connect target %@ without taking commandLock (%s)",
+              target, errText);
+        if (returnCode) { *returnCode = 0; }
+        return msg;
+    }
+    return nil;
+}
+
 - (NSString *)executeADBCommandUnderlying:(NSArray <NSString *>*)commands returnCode:(int*)returnCode allowRecovery:(BOOL)allowRecovery
 {
+    return [self executeADBCommandUnderlying:commands returnCode:returnCode allowRecovery:allowRecovery skipConnectPreProbe:NO];
+}
+
+- (NSString *)executeADBCommandUnderlying:(NSArray <NSString *>*)commands returnCode:(int*)returnCode allowRecovery:(BOOL)allowRecovery skipConnectPreProbe:(BOOL)skipPreProbe
+{
+    if (!skipPreProbe) {
+        NSString *rejected = [self fastRejectUnreachableConnectIfNeeded:commands returnCode:returnCode];
+        if (rejected != nil) {
+            return rejected;
+        }
+    }
+
     [self.commandLock lock];
     @try {
         char *output = NULL;
@@ -562,24 +797,34 @@ static NSString *g_persistentHomeString = nil;
 
 - (NSString *)executeADBCommand:(NSArray <NSString *>*)commands returnCode:(int * __nullable)returnCode
 {
+    // Reject dead remote `adb connect` targets BEFORE even contending for `ensureADBLaunched`'s lock.
+    NSString *rejected = [self fastRejectUnreachableConnectIfNeeded:commands returnCode:returnCode];
+    if (rejected != nil) {
+        return rejected;
+    }
     if (![self ensureADBLaunched]) {
         NSLog(@"❌ ADB Client not launched yet!");
         if (returnCode) { *returnCode = -1; }
         return nil;
     }
-    return [self executeADBCommandUnderlying:commands returnCode:returnCode allowRecovery:YES];
+    return [self executeADBCommandUnderlying:commands returnCode:returnCode allowRecovery:YES skipConnectPreProbe:YES];
 }
 
 - (void)executeADBCommandAsync:(NSArray<NSString *> *)commands callback:(ADBClientCallback)callback
 {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        int returnCode = -1;
+        NSString *rejected = [self fastRejectUnreachableConnectIfNeeded:commands returnCode:&returnCode];
+        if (rejected != nil) {
+            if (callback) { callback(rejected, returnCode); }
+            return;
+        }
         if (![self ensureADBLaunched]) {
             NSLog(@"❌ ADB Client not launched yet!");
             if (callback) { callback(nil, -1); }
             return;
         }
-        int returnCode = -1;
-        NSString *output = [self executeADBCommand:commands returnCode:&returnCode];
+        NSString *output = [self executeADBCommandUnderlying:commands returnCode:&returnCode allowRecovery:YES skipConnectPreProbe:YES];
         if (callback) { callback(output, returnCode); }
     });
 }

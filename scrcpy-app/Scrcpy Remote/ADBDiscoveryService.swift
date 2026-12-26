@@ -669,8 +669,22 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
     /// Returns ALL currently online LAN/mDNS endpoints matching a saved device card
     /// (including multi-NIC IPv4/IPv6 addresses and both TLS + 5555 ports on the same physical device).
     func activeDiscoveredEndpoints(for session: ScrcpySessionModel) -> [DeviceEndpoint] {
+        Self.matchDiscoveredEndpoints(
+            for: session,
+            services: connectableServices,
+            knownIdentityByEndpoint: knownIdentityByEndpoint
+        )
+    }
+
+    /// Pure matching helper shared by `activeDiscoveredEndpoints(for:)` and unit tests:
+    /// matches by canonical device key, persisted `discoveryServiceName` (including non-AOSP
+    /// `altdb-*` names across DHCP IP changes), or saved LAN host IP.
+    static func matchDiscoveredEndpoints(
+        for session: ScrcpySessionModel,
+        services: [DiscoveredADBService],
+        knownIdentityByEndpoint: [String: DeviceIdentity] = [:]
+    ) -> [DeviceEndpoint] {
         guard session.deviceType == .adb else { return [] }
-        let services = connectableServices
         guard !services.isEmpty else { return [] }
 
         let sessionKey = session.effectiveCanonicalDeviceKey
@@ -766,6 +780,18 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
     private var knownGUIDByHost: [String: String] = [:]
     private var knownIdentityByEndpoint: [String: DeviceIdentity] = [:]
     private var knownMDNSConnectableHosts: Set<String> = []
+    private var discoveredServiceNameByHost: [String: String] = [:]
+
+    /// Thread-safe lookup for the best live mDNS service name (including `altdb-*` and `adb-*`)
+    /// currently advertising for `host`, so successful connections persist `discoveryServiceName`.
+    func discoveredServiceName(forHost host: String) -> String? {
+        let hostLower = DeviceEndpointAddress.normalizeHost(host).lowercased()
+        guard !hostLower.isEmpty else { return nil }
+        stateLock.lock()
+        let name = discoveredServiceNameByHost[hostLower]
+        stateLock.unlock()
+        return name
+    }
 
     func recordPairedDeviceGUID(_ guid: String?, forHost host: String) {
         guard let guid = DeviceIdentityResolver.sanitizeValue(guid) else { return }
@@ -786,13 +812,33 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
 
     func recordDiscoveredIdentity(_ identity: DeviceIdentity?, forHost host: String, port: Int) {
         guard let identity, !identity.isEmpty else { return }
-        let epKey = "\(host.trimmingCharacters(in: .whitespacesAndNewlines)):\(port)".lowercased()
+        let normalizedHost = DeviceEndpointAddress.normalizeHost(host)
+        let hostLower = normalizedHost.lowercased()
+        let epKey = "\(normalizedHost):\(port)".lowercased()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let merged = self.knownIdentityByEndpoint[epKey]?.merged(with: identity) ?? identity
             self.knownIdentityByEndpoint[epKey] = merged
             if let guid = merged.adbGUID {
-                self.knownGUIDByHost[host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = guid
+                self.knownGUIDByHost[hostLower] = guid
+            }
+            // Also bind identity to any live mDNS service on the same host (including `altdb-*`
+            // services with empty TXT records) and persist its `serviceName` to the saved card.
+            let sameHostServices = self.servicesByKey.values.filter { svc in
+                svc.kind.isConnectable &&
+                svc.structuredEndpoints.contains(where: { $0.host.lowercased() == hostLower })
+            }
+            for svc in sameHostServices {
+                let svcEpKey = svc.endpointDisplay.lowercased()
+                self.knownIdentityByEndpoint[svcEpKey] = self.knownIdentityByEndpoint[svcEpKey]?.merged(with: merged) ?? merged
+                if !svc.serviceName.isEmpty {
+                    SessionManager.shared.mergeDiscoveredEndpointsForSavedDevice(
+                        canonicalKey: merged.canonicalDeviceKey,
+                        endpoints: svc.structuredEndpoints,
+                        serviceName: svc.serviceName,
+                        inferredIdentity: merged
+                    )
+                }
             }
             self.publishSortedServicesOnMain()
         }
@@ -1508,8 +1554,23 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
                 .filter { $0.kind.isConnectable && $0.kind != .lanPort5555 }
                 .map { $0.host.lowercased() }
         )
+        var serviceNamesByHost: [String: String] = [:]
+        // Prefer TLS mDNS service names (including `altdb-*` and `adb-*`) over legacy mDNS.
+        let orderedMDNS = servicesByKey.values
+            .filter { $0.kind.isConnectable && !$0.serviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .sorted { sortPriority($0.kind) < sortPriority($1.kind) }
+        for svc in orderedMDNS {
+            let trimmedName = svc.serviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            for ep in svc.structuredEndpoints where ep.transport == .lan {
+                let hKey = ep.host.lowercased()
+                if serviceNamesByHost[hKey] == nil {
+                    serviceNamesByHost[hKey] = trimmedName
+                }
+            }
+        }
         stateLock.lock()
         knownMDNSConnectableHosts = mdnsHosts
+        discoveredServiceNameByHost = serviceNamesByHost
         stateLock.unlock()
         publishSortedServicesOnMain()
 

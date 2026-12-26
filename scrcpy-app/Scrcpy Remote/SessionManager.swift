@@ -1944,14 +1944,33 @@ class SessionManager {
     }
 
     /// Records the actually connected endpoint & timestamp WITHOUT overwriting original primary `host`/`port`.
+    /// Also persists any live discovered mDNS service name (e.g. `altdb-*` or `adb-*`) for LAN endpoints so
+    /// subsequent DHCP IP renewals still resolve to this saved card.
     @discardableResult
-    func recordSuccessfulEndpoint(for sessionId: UUID, endpoint: DeviceEndpoint, at date: Date = Date()) -> ScrcpySessionModel? {
+    func recordSuccessfulEndpoint(
+        for sessionId: UUID,
+        endpoint: DeviceEndpoint,
+        serviceName: String? = nil,
+        at date: Date = Date()
+    ) -> ScrcpySessionModel? {
         guard endpoint.isValid else { return nil }
         var sessions = loadSessions()
         guard let index = sessions.firstIndex(where: { $0.id == sessionId }) else {
             return nil
         }
         sessions[index].recordSuccessfulEndpoint(endpoint, at: date)
+        let resolvedServiceName: String? = {
+            if let explicit = serviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            if endpoint.transport == .lan {
+                return ADBDiscoveryService.shared.discoveredServiceName(forHost: endpoint.host)
+            }
+            return nil
+        }()
+        if let resolvedServiceName, !resolvedServiceName.isEmpty {
+            sessions[index].discoveryServiceName = resolvedServiceName
+        }
         if let data = try? JSONEncoder().encode(sessions) {
             writeSessionsDataAsync(data)
         }
