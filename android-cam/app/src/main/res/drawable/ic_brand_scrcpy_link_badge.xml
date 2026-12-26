@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v4-B Flat Arc Pierce brand badge for MaterialToolbar -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="28dp"
+    android:height="28dp"
+    android:viewportWidth="28"
+    android:viewportHeight="28">
+
+    <!-- Rounded dark carbon container matching launcher icon background (#14161B) -->
+    <path
+        android:fillColor="#FF14161B"
+        android:pathData="M 7.5,0 L 20.5,0 A 7.5,7.5 0 0 1 28,7.5 L 28,20.5 A 7.5,7.5 0 0 1 20.5,28 L 7.5,28 A 7.5,7.5 0 0 1 0,20.5 L 0,7.5 A 7.5,7.5 0 0 1 7.5,0 Z" />
+
+    <!-- Top-left 90-degree flat-cut white arc -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M 4.200,14 A 9.800,9.800 0 0 1 14,4.200 L 14,6.963 A 7.037,7.037 0 0 0 6.963,14 Z" />
+
+    <!-- Bottom-right 90-degree flat-cut white arc -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M 23.800,14 A 9.800,9.800 0 0 1 14,23.800 L 14,21.037 A 7.037,7.037 0 0 0 21.037,14 Z" />
+
+    <!-- 45-degree cyan-to-emerald diagonal capsule shuttle -->
+    <path android:pathData="M 5.789,20.240 L 20.240,5.789 A 1.393,1.393 0 0 1 22.211,7.760 L 7.760,22.211 A 1.393,1.393 0 0 1 5.789,20.240 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="5.789"
+                android:startY="22.211"
+                android:endX="22.211"
+                android:endY="5.789"
+                android:tileMode="clamp">
+                <item android:offset="0.0" android:color="#FF22D3EE" />
+                <item android:offset="1.0" android:color="#FF34D399" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

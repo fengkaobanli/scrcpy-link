@@ -36,9 +36,10 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Unified Android Companion Service hosted inside Scrcpy Cam (`com.fengkaobanli.scrcpycam`),
+ * Unified Android Companion Service hosted inside Scrcpy Link Companion (`com.fengkaobanli.scrcpylink`),
  * listening on `localabstract:scrcpy_companion` with exact protocol v3 compatibility.
  *
  * Zero Wi-Fi port exposure, zero `adb reverse` needed: iOS/iPadOS connects directly over
@@ -48,25 +49,53 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class CompanionService extends Service {
 
-    private static final String TAG = "ScrcpyCompanion-Service";
+    private static final String TAG = "ScrcpyLink-Companion";
 
     public static final String SOCKET_NAME = "scrcpy_companion";
     public static final int PROTOCOL_VERSION = 3;
     public static final String CHANNEL_ID = "scrcpy_companion_channel";
     public static final int NOTIFICATION_ID = 41021;
 
-    public static final String ACTION_START = "com.fengkaobanli.scrcpycam.action.COMPANION_START";
-    public static final String ACTION_STOP = "com.fengkaobanli.scrcpycam.action.COMPANION_STOP";
+    public static final String ACTION_START = "com.fengkaobanli.scrcpylink.action.COMPANION_START";
+    public static final String ACTION_STOP = "com.fengkaobanli.scrcpylink.action.COMPANION_STOP";
+
+    /** Backward-compatible v1.1.0 actions accepted so older iOS builds or scripts keep working. */
+    public static final String LEGACY_ACTION_START = "com.fengkaobanli.scrcpycam.action.COMPANION_START";
+    public static final String LEGACY_ACTION_STOP = "com.fengkaobanli.scrcpycam.action.COMPANION_STOP";
 
     private static final long SUBSCRIBE_TICK_MS = 2500L;
     private static final long EVENT_COALESCE_MS = 40L;
+
+    public static final class ConnectionState {
+        public final boolean running;
+        public final int activeClientCount;
+        public final int activeSubscriberCount;
+
+        public ConnectionState(boolean running, int activeClientCount, int activeSubscriberCount) {
+            this.running = running;
+            this.activeClientCount = Math.max(0, activeClientCount);
+            this.activeSubscriberCount = Math.max(0, activeSubscriberCount);
+        }
+
+        public boolean isConnected() {
+            return running && (activeClientCount > 0 || activeSubscriberCount > 0);
+        }
+    }
 
     public interface RunningStateListener {
         void onCompanionRunningChanged(boolean running);
     }
 
+    public interface ConnectionStateListener {
+        void onCompanionConnectionStateChanged(ConnectionState state);
+    }
+
     private static final AtomicBoolean GLOBAL_RUNNING = new AtomicBoolean(false);
+    private static final AtomicInteger ACTIVE_CLIENT_COUNT = new AtomicInteger(0);
+    private static final AtomicInteger ACTIVE_SUBSCRIBER_COUNT = new AtomicInteger(0);
     private static final CopyOnWriteArraySet<RunningStateListener> RUNNING_LISTENERS =
+            new CopyOnWriteArraySet<>();
+    private static final CopyOnWriteArraySet<ConnectionStateListener> CONNECTION_LISTENERS =
             new CopyOnWriteArraySet<>();
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -75,8 +104,39 @@ public final class CompanionService extends Service {
     private Thread acceptThread;
     private ExecutorService clientPool;
 
+    public static boolean isStartAction(String action) {
+        return action == null
+                || action.isEmpty()
+                || ACTION_START.equals(action)
+                || LEGACY_ACTION_START.equals(action);
+    }
+
+    public static boolean isStopAction(String action) {
+        return ACTION_STOP.equals(action) || LEGACY_ACTION_STOP.equals(action);
+    }
+
     public static boolean isRunning() {
         return GLOBAL_RUNNING.get();
+    }
+
+    public static int getActiveClientCount() {
+        return Math.max(0, ACTIVE_CLIENT_COUNT.get());
+    }
+
+    public static int getActiveSubscriberCount() {
+        return Math.max(0, ACTIVE_SUBSCRIBER_COUNT.get());
+    }
+
+    public static ConnectionState getConnectionStateSnapshot() {
+        boolean isUp = GLOBAL_RUNNING.get();
+        if (!isUp) {
+            return new ConnectionState(false, 0, 0);
+        }
+        return new ConnectionState(
+                true,
+                Math.max(0, ACTIVE_CLIENT_COUNT.get()),
+                Math.max(0, ACTIVE_SUBSCRIBER_COUNT.get())
+        );
     }
 
     public static void addRunningStateListener(RunningStateListener listener) {
@@ -91,14 +151,71 @@ public final class CompanionService extends Service {
         }
     }
 
-    private static void publishRunningState(boolean active) {
-        boolean changed = GLOBAL_RUNNING.getAndSet(active) != active;
-        if (!changed) return;
-        for (RunningStateListener listener : RUNNING_LISTENERS) {
+    public static void addConnectionStateListener(ConnectionStateListener listener) {
+        if (listener != null) {
+            CONNECTION_LISTENERS.add(listener);
+        }
+    }
+
+    public static void removeConnectionStateListener(ConnectionStateListener listener) {
+        if (listener != null) {
+            CONNECTION_LISTENERS.remove(listener);
+        }
+    }
+
+    private static void notifyConnectionStateListeners() {
+        ConnectionState snapshot = getConnectionStateSnapshot();
+        for (ConnectionStateListener listener : CONNECTION_LISTENERS) {
             try {
-                listener.onCompanionRunningChanged(active);
+                listener.onCompanionConnectionStateChanged(snapshot);
             } catch (Throwable ignored) {}
         }
+    }
+
+    static void publishRunningState(boolean active) {
+        boolean changed = GLOBAL_RUNNING.getAndSet(active) != active;
+        if (!active) {
+            ACTIVE_CLIENT_COUNT.set(0);
+            ACTIVE_SUBSCRIBER_COUNT.set(0);
+        }
+        if (changed) {
+            for (RunningStateListener listener : RUNNING_LISTENERS) {
+                try {
+                    listener.onCompanionRunningChanged(active);
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (changed || !active) {
+            notifyConnectionStateListeners();
+        }
+    }
+
+    static void onClientConnected() {
+        ACTIVE_CLIENT_COUNT.incrementAndGet();
+        notifyConnectionStateListeners();
+    }
+
+    static void onClientDisconnected() {
+        ACTIVE_CLIENT_COUNT.updateAndGet(v -> Math.max(0, v - 1));
+        notifyConnectionStateListeners();
+    }
+
+    static void onSubscriberStarted() {
+        ACTIVE_SUBSCRIBER_COUNT.incrementAndGet();
+        notifyConnectionStateListeners();
+    }
+
+    static void onSubscriberEnded() {
+        ACTIVE_SUBSCRIBER_COUNT.updateAndGet(v -> Math.max(0, v - 1));
+        notifyConnectionStateListeners();
+    }
+
+    static void resetStateForTest() {
+        GLOBAL_RUNNING.set(false);
+        ACTIVE_CLIENT_COUNT.set(0);
+        ACTIVE_SUBSCRIBER_COUNT.set(0);
+        RUNNING_LISTENERS.clear();
+        CONNECTION_LISTENERS.clear();
     }
 
     public static void start(Context context) {
@@ -128,7 +245,7 @@ public final class CompanionService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+        if (intent != null && isStopAction(intent.getAction())) {
             stopSocketServer();
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -204,7 +321,7 @@ public final class CompanionService extends Service {
             Notification notif = builder
                     .setContentTitle(getString(R.string.companion_notif_title))
                     .setContentText(getString(R.string.companion_notif_text))
-                    .setSmallIcon(R.drawable.ic_m3_devices)
+                    .setSmallIcon(R.drawable.ic_stat_scrcpy_link)
                     .setContentIntent(openIntent)
                     .addAction(new Notification.Action.Builder(
                             null,
@@ -284,6 +401,7 @@ public final class CompanionService extends Service {
     }
 
     private void handleClient(LocalSocket socket) {
+        onClientConnected();
         try (LocalSocket s = socket;
              BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
              BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8))) {
@@ -325,7 +443,10 @@ public final class CompanionService extends Service {
                 writer.write("HELPER_ERR\tUnknown command: " + cmd + "\n");
                 writer.flush();
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            onClientDisconnected();
+        }
     }
 
     private void handleSubscribe(BufferedReader reader, BufferedWriter writer) throws Exception {
@@ -370,6 +491,7 @@ public final class CompanionService extends Service {
 
         CompanionNotificationListener.addChangeListener(onNotifOrMediaChanged);
         telemetryWakeups.add(onTelemetryChanged);
+        onSubscriberStarted();
         try {
             // Initial full snapshot: permissions, telemetry, notifications, media
             writeJsonLine(writer, CompanionTelemetryCollector.buildPermissionsJson(this));
@@ -437,6 +559,7 @@ public final class CompanionService extends Service {
             }
         } finally {
             alive.set(false);
+            onSubscriberEnded();
             CompanionNotificationListener.removeChangeListener(onNotifOrMediaChanged);
             telemetryWakeups.remove(onTelemetryChanged);
         }

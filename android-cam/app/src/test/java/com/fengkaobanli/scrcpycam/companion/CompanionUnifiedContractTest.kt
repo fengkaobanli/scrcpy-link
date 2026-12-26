@@ -1,11 +1,14 @@
 package com.fengkaobanli.scrcpycam.companion
 
 import android.media.AudioManager
+import com.fengkaobanli.scrcpycam.device.AdbDebugState
 import com.fengkaobanli.scrcpycam.device.DeviceBrandInfo
 import com.fengkaobanli.scrcpycam.device.DeviceCardPresentation
 import com.fengkaobanli.scrcpycam.device.DeviceInfo
+import com.fengkaobanli.scrcpycam.hook.VirtualCamHookEntry
 import com.fengkaobanli.scrcpycam.stream.LocalEndpointInfo
 import com.fengkaobanli.scrcpycam.stream.RecamRuntimeStatus
+import com.fengkaobanli.scrcpycam.stream.RemoteCamForegroundService
 import com.fengkaobanli.scrcpycam.stream.StreamStatusSnapshot
 import com.scrcpy.remote.companion.CompanionAppScanner
 import com.scrcpy.remote.companion.CompanionNotificationListener
@@ -21,23 +24,52 @@ class CompanionUnifiedContractTest {
 
     @Test
     fun unifiedComponentConstants_matchManifestAndProtocolContract() {
-        assertEquals("com.fengkaobanli.scrcpycam", CompanionBridge.PACKAGE_NAME)
+        assertEquals("com.fengkaobanli.scrcpylink", CompanionBridge.PACKAGE_NAME)
+        assertEquals("com.fengkaobanli.scrcpylink", VirtualCamHookEntry.SELF_PACKAGE)
         assertEquals("scrcpy_companion", CompanionBridge.SOCKET_NAME)
         assertEquals("localabstract:scrcpy_companion", CompanionBridge.ABSTRACT_SOCKET_ADDRESS)
         assertEquals(3, CompanionBridge.PROTOCOL_VERSION)
 
         assertEquals(
-            "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService",
+            "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService",
             CompanionBridge.SERVICE_COMPONENT,
         )
         assertEquals(
-            "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener",
+            "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener",
             CompanionBridge.NOTIFICATION_LISTENER_COMPONENT,
         )
         assertEquals(
-            "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity",
+            "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity",
             CompanionBridge.LAUNCH_ACTIVITY_COMPONENT,
         )
+    }
+
+    @Test
+    fun actionContracts_upgradeToScrcpyLinkWhilePreservingLegacyCompatibility() {
+        assertEquals("com.fengkaobanli.scrcpylink.action.COMPANION_START", CompanionService.ACTION_START)
+        assertEquals("com.fengkaobanli.scrcpylink.action.COMPANION_STOP", CompanionService.ACTION_STOP)
+        assertEquals("com.fengkaobanli.scrcpycam.action.COMPANION_START", CompanionService.LEGACY_ACTION_START)
+        assertEquals("com.fengkaobanli.scrcpycam.action.COMPANION_STOP", CompanionService.LEGACY_ACTION_STOP)
+
+        assertTrue(CompanionService.isStartAction(CompanionService.ACTION_START))
+        assertTrue(CompanionService.isStartAction(CompanionService.LEGACY_ACTION_START))
+        assertTrue(CompanionService.isStartAction(null))
+        assertTrue(CompanionService.isStartAction(""))
+        assertFalse(CompanionService.isStartAction(CompanionService.ACTION_STOP))
+
+        assertTrue(CompanionService.isStopAction(CompanionService.ACTION_STOP))
+        assertTrue(CompanionService.isStopAction(CompanionService.LEGACY_ACTION_STOP))
+        assertFalse(CompanionService.isStopAction(CompanionService.ACTION_START))
+
+        assertEquals("com.fengkaobanli.scrcpylink.action.START", RemoteCamForegroundService.ACTION_START)
+        assertEquals("com.fengkaobanli.scrcpylink.action.STOP", RemoteCamForegroundService.ACTION_STOP)
+        assertEquals("com.fengkaobanli.scrcpylink.action.RESTART", RemoteCamForegroundService.ACTION_RESTART)
+        assertTrue(RemoteCamForegroundService.isStartAction(RemoteCamForegroundService.ACTION_START))
+        assertTrue(RemoteCamForegroundService.isStartAction(RemoteCamForegroundService.LEGACY_ACTION_START))
+        assertTrue(RemoteCamForegroundService.isStopAction(RemoteCamForegroundService.ACTION_STOP))
+        assertTrue(RemoteCamForegroundService.isStopAction(RemoteCamForegroundService.LEGACY_ACTION_STOP))
+        assertTrue(RemoteCamForegroundService.isRestartAction(RemoteCamForegroundService.ACTION_RESTART))
+        assertTrue(RemoteCamForegroundService.isRestartAction(RemoteCamForegroundService.LEGACY_ACTION_RESTART))
     }
 
     @Test
@@ -84,21 +116,22 @@ class CompanionUnifiedContractTest {
     }
 
     @Test
-    fun notificationListenerFlatListCheck_matchesUnifiedComponentWithoutLegacyFalsePositive() {
-        val unifiedEntry = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
-        val legacyEntry = "com.scrcpy.remote.companion/.CompanionNotificationListener"
+    fun notificationListenerFlatListCheck_matchesScrcpyLinkComponentWithoutLegacyFalsePositive() {
+        val currentEntry = "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener"
+        val legacyCamEntry = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
+        val legacyCompanionEntry = "com.scrcpy.remote.companion/.CompanionNotificationListener"
         val otherEntry = "com.android.systemui/.NotificationListener"
 
         assertTrue(
             CompanionNotificationListener.isNotificationAccessEnabledInFlatList(
-                "$otherEntry:$unifiedEntry",
+                "$otherEntry:$currentEntry",
                 CompanionBridge.PACKAGE_NAME,
                 CompanionBridge.NOTIFICATION_LISTENER_CLASS_NAME,
             ),
         )
         assertFalse(
             CompanionNotificationListener.isNotificationAccessEnabledInFlatList(
-                "$otherEntry:$legacyEntry",
+                "$otherEntry:$legacyCamEntry:$legacyCompanionEntry",
                 CompanionBridge.PACKAGE_NAME,
                 CompanionBridge.NOTIFICATION_LISTENER_CLASS_NAME,
             ),
@@ -115,7 +148,7 @@ class CompanionUnifiedContractTest {
     @Test
     fun scannerAndTelemetryHelpers_validatePackagesSsidAndVolumeStreams() {
         assertTrue(CompanionAppScanner.isValidPkg("com.tencent.mm"))
-        assertTrue(CompanionAppScanner.isValidPkg("com.fengkaobanli.scrcpycam"))
+        assertTrue(CompanionAppScanner.isValidPkg("com.fengkaobanli.scrcpylink"))
         assertFalse(CompanionAppScanner.isValidPkg("no_dot"))
         assertFalse(CompanionAppScanner.isValidPkg("com.has space"))
         assertFalse(CompanionAppScanner.isValidPkg("com.bad-char"))
@@ -138,7 +171,7 @@ class CompanionUnifiedContractTest {
     }
 
     @Test
-    fun diagnosticsSummary_includesCompanionAndNotificationListenerStatus() {
+    fun diagnosticsSummary_includesPackageVersionCompanionCountsAdbAndRootProbeState() {
         val info = DeviceInfo(
             deviceName = "Find X8",
             brand = DeviceBrandInfo("OPPO", "OP", "oppo", true),
@@ -150,17 +183,24 @@ class CompanionUnifiedContractTest {
             sdkInt = 35,
             primaryAbi = "arm64-v8a",
         )
-        val diag = DeviceCardPresentation.buildDiagnosticsSummary(
+        val diagRootFree = DeviceCardPresentation.buildDiagnosticsSummary(
             deviceInfo = info,
-            snapshot = StreamStatusSnapshot(serviceRunning = true),
-            probedRecam = RecamRuntimeStatus(rootAvailable = true, active = true, hooksInstalled = 4, feederRunning = true),
+            snapshot = StreamStatusSnapshot(serviceRunning = false),
+            probedRecam = RecamRuntimeStatus(),
             endpoints = listOf(LocalEndpointInfo("wlan0", "192.168.1.88", "Wi-Fi", 2)),
             notificationsGranted = true,
             ignoringBatteryOptimizations = true,
             companionRunning = true,
             notificationListenerGranted = true,
+            companionActiveClients = 2,
+            companionActiveSubscribers = 1,
+            adbDebugState = AdbDebugState.WIRELESS_ENABLED,
+            rootProbed = false,
         )
-        assertTrue(diag.contains("伴生服务：运行中 · localabstract:scrcpy_companion · 协议 v3"))
-        assertTrue(diag.contains("通知使用权已授权"))
+        assertTrue(diagRootFree.contains("com.fengkaobanli.scrcpylink · v1.2.0 (3)"))
+        assertTrue(diagRootFree.contains("伴生服务：运行中 · localabstract:scrcpy_companion · 协议 v3 · 活跃订阅 1 / 连接 2"))
+        assertTrue(diagRootFree.contains("调试开关：无线调试已开启"))
+        assertTrue(diagRootFree.contains("Root / LSPosed：未探测"))
+        assertTrue(diagRootFree.contains("通知使用权已授权"))
     }
 }

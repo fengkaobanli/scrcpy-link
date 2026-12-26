@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ cold-start SplashScreen matches v4-B dark carbon background (#14161B)
+         so both white flat-cut arcs remain crisp in light and dark system themes. -->
+    <style name="Theme.ScrcpyCam" parent="Base.Theme.ScrcpyCam">
+        <item name="android:windowSplashScreenBackground">@color/ic_launcher_background</item>
+    </style>
+</resources>

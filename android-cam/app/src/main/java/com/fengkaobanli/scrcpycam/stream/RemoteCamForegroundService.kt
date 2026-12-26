@@ -38,13 +38,27 @@ import java.util.concurrent.atomic.AtomicReference
 class RemoteCamForegroundService : Service() {
 
     companion object {
-        private const val TAG = "ScrcpyCam-Service"
+        private const val TAG = "ScrcpyLink-CamService"
         private const val CHANNEL_ID = "scrcpy_cam_receiver_channel"
         private const val NOTIFICATION_ID = 19527
 
-        const val ACTION_START = "com.fengkaobanli.scrcpycam.action.START"
-        const val ACTION_STOP = "com.fengkaobanli.scrcpycam.action.STOP"
-        const val ACTION_RESTART = "com.fengkaobanli.scrcpycam.action.RESTART"
+        const val ACTION_START = "com.fengkaobanli.scrcpylink.action.START"
+        const val ACTION_STOP = "com.fengkaobanli.scrcpylink.action.STOP"
+        const val ACTION_RESTART = "com.fengkaobanli.scrcpylink.action.RESTART"
+
+        /** Backward-compatible v1.1.0 actions accepted for existing scripts/integrations. */
+        const val LEGACY_ACTION_START = "com.fengkaobanli.scrcpycam.action.START"
+        const val LEGACY_ACTION_STOP = "com.fengkaobanli.scrcpycam.action.STOP"
+        const val LEGACY_ACTION_RESTART = "com.fengkaobanli.scrcpycam.action.RESTART"
+
+        fun isStopAction(action: String?): Boolean =
+            action == ACTION_STOP || action == LEGACY_ACTION_STOP
+
+        fun isRestartAction(action: String?): Boolean =
+            action == ACTION_RESTART || action == LEGACY_ACTION_RESTART
+
+        fun isStartAction(action: String?): Boolean =
+            action == null || action == ACTION_START || action == LEGACY_ACTION_START
 
         fun start(context: Context) {
             val intent = Intent(context, RemoteCamForegroundService::class.java).apply {
@@ -137,8 +151,9 @@ class RemoteCamForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
+        val action = intent?.action
+        when {
+            isStopAction(action) -> {
                 explicitStopRequested.set(true)
                 stopServers(stopRecamDaemon = true)
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -146,7 +161,7 @@ class RemoteCamForegroundService : Service() {
                 return START_NOT_STICKY
             }
 
-            ACTION_RESTART -> {
+            isRestartAction(action) -> {
                 explicitStopRequested.set(false)
                 stopServers(stopRecamDaemon = true)
                 startServers(forceRestartRecam = true)
@@ -667,7 +682,7 @@ class RemoteCamForegroundService : Service() {
         }
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_videocam)
+            .setSmallIcon(R.drawable.ic_stat_scrcpy_link)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
@@ -716,7 +731,7 @@ class RemoteCamForegroundService : Service() {
                 return
             }
             val lock = wakeLock ?: getSystemService(PowerManager::class.java)
-                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ScrcpyCam::ReceiverLock")
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ScrcpyLink::ReceiverLock")
                 ?.apply { setReferenceCounted(false) }
                 ?.also { wakeLock = it }
                 ?: return
@@ -724,7 +739,7 @@ class RemoteCamForegroundService : Service() {
             wakeLockAcquiredAtUptimeMs = now
             Log.i(
                 TAG,
-                "${if (held) "续期" else "按需获取"} WakeLock (ScrcpyCam::ReceiverLock, lease=${ServicePowerPolicy.WAKE_LOCK_LEASE_MS}ms)",
+                "${if (held) "续期" else "按需获取"} WakeLock (ScrcpyLink::ReceiverLock, lease=${ServicePowerPolicy.WAKE_LOCK_LEASE_MS}ms)",
             )
         } catch (t: Throwable) {
             Log.w(TAG, "获取 WakeLock 异常: ${t.message}")
@@ -735,7 +750,7 @@ class RemoteCamForegroundService : Service() {
         try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
-                Log.i(TAG, "释放 WakeLock (ScrcpyCam::ReceiverLock, reason=$reason)")
+                Log.i(TAG, "释放 WakeLock (ScrcpyLink::ReceiverLock, reason=$reason)")
             }
         } catch (_: Throwable) {
         }
@@ -752,11 +767,11 @@ class RemoteCamForegroundService : Service() {
                 @Suppress("DEPRECATION")
                 WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
-            val lock = wifiLock ?: wm.createWifiLock(mode, "ScrcpyCam::WifiLowLatencyLock")
+            val lock = wifiLock ?: wm.createWifiLock(mode, "ScrcpyLink::WifiLowLatencyLock")
                 .apply { setReferenceCounted(false) }
                 .also { wifiLock = it }
             lock.acquire()
-            Log.i(TAG, "按需获取 WifiLock (ScrcpyCam::WifiLowLatencyLock, mode=$mode)")
+            Log.i(TAG, "按需获取 WifiLock (ScrcpyLink::WifiLowLatencyLock, mode=$mode)")
         } catch (t: Throwable) {
             Log.w(TAG, "获取 WifiLock 异常: ${t.message}")
         }
@@ -766,7 +781,7 @@ class RemoteCamForegroundService : Service() {
         try {
             if (wifiLock?.isHeld == true) {
                 wifiLock?.release()
-                Log.i(TAG, "释放 WifiLock (ScrcpyCam::WifiLowLatencyLock, reason=$reason)")
+                Log.i(TAG, "释放 WifiLock (ScrcpyLink::WifiLowLatencyLock, reason=$reason)")
             }
         } catch (_: Throwable) {
         }

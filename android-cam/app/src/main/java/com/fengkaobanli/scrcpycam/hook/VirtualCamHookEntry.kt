@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class VirtualCamHookEntry : IXposedHookLoadPackage {
 
     companion object {
-        private const val SELF_PACKAGE = "com.fengkaobanli.scrcpycam"
+        const val SELF_PACKAGE = "com.fengkaobanli.scrcpylink"
         private val SKIPPED_SYSTEM_PACKAGES = setOf(
             "android",
             "com.android.systemui",

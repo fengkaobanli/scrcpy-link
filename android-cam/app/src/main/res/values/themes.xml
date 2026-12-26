@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.ScrcpyCam" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Base.Theme.ScrcpyCam" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/md_theme_primary</item>
         <item name="colorOnPrimary">@color/md_theme_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_primaryContainer</item>
@@ -41,6 +41,8 @@
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
+
+    <style name="Theme.ScrcpyCam" parent="Base.Theme.ScrcpyCam" />
 
     <!-- Expressive M3 Card Styles -->
     <style name="Widget.ScrcpyCam.Card" parent="Widget.Material3.CardView.Filled">

@@ -33,13 +33,14 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
- * Modular NotificationListenerService + MediaSession monitor merged into Scrcpy Cam
- * (`com.fengkaobanli.scrcpycam`). Preserves the exact Android Companion v3 protocol.
+ * Modular NotificationListenerService + MediaSession monitor hosted inside Scrcpy Link Companion
+ * (`com.fengkaobanli.scrcpylink`). Preserves the exact Android Companion v3 protocol.
  */
 public final class CompanionNotificationListener extends NotificationListenerService {
 
-    private static final String LEGACY_COMPANION_PACKAGE = "com.scrcpy.remote.companion";
-    private static final String UNIFIED_APP_PACKAGE = "com.fengkaobanli.scrcpycam";
+    public static final String CURRENT_APP_PACKAGE = "com.fengkaobanli.scrcpylink";
+    public static final String LEGACY_CAM_PACKAGE = "com.fengkaobanli.scrcpycam";
+    public static final String LEGACY_COMPANION_PACKAGE = "com.scrcpy.remote.companion";
     private static final int MAX_NOTIFICATIONS = 30;
     private static final int MAX_TITLE_LEN = 200;
     private static final int MAX_TEXT_LEN = 600;
@@ -159,7 +160,7 @@ public final class CompanionNotificationListener extends NotificationListenerSer
                     "enabled_notification_listeners"
             );
             String pkg = context.getPackageName();
-            if (pkg == null || pkg.isEmpty()) pkg = UNIFIED_APP_PACKAGE;
+            if (pkg == null || pkg.isEmpty()) pkg = CURRENT_APP_PACKAGE;
             return isNotificationAccessEnabledInFlatList(
                     flat,
                     pkg,
@@ -211,9 +212,11 @@ public final class CompanionNotificationListener extends NotificationListenerSer
         return false;
     }
 
-    static boolean isIgnoredSelfPackage(Context context, String pkg) {
+    public static boolean isIgnoredSelfPackage(Context context, String pkg) {
         if (pkg == null || pkg.isEmpty()) return true;
-        if (UNIFIED_APP_PACKAGE.equals(pkg) || LEGACY_COMPANION_PACKAGE.equals(pkg)) {
+        if (CURRENT_APP_PACKAGE.equals(pkg)
+                || LEGACY_CAM_PACKAGE.equals(pkg)
+                || LEGACY_COMPANION_PACKAGE.equals(pkg)) {
             return true;
         }
         if (context != null) {

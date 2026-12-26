@@ -1,12 +1,14 @@
 package com.fengkaobanli.scrcpycam
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -20,6 +22,8 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.AttrRes
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -30,6 +34,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.fengkaobanli.scrcpycam.companion.CompanionBridge
 import com.fengkaobanli.scrcpycam.databinding.ActivityMainBinding
+import com.fengkaobanli.scrcpycam.device.AdbDebugState
+import com.fengkaobanli.scrcpycam.device.AdbDebugStatusReader
 import com.fengkaobanli.scrcpycam.device.ConnectedPeerCardModel
 import com.fengkaobanli.scrcpycam.device.DeviceCardPresentation
 import com.fengkaobanli.scrcpycam.device.DeviceIdentityResolver
@@ -46,8 +52,10 @@ import com.fengkaobanli.scrcpycam.stream.ServiceStateBus
 import com.fengkaobanli.scrcpycam.stream.StreamStatusSnapshot
 import com.fengkaobanli.scrcpycam.stream.VirtualCamConfig
 import com.fengkaobanli.scrcpycam.stream.VirtualCamEngine
+import com.fengkaobanli.scrcpycam.ui.MainTab
+import com.fengkaobanli.scrcpycam.ui.TabAndRootProbePolicy
+import com.fengkaobanli.scrcpycam.ui.VirtualCamUiPolicy
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.scrcpy.remote.companion.CompanionService
 import kotlinx.coroutines.Dispatchers
@@ -59,37 +67,69 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var localDeviceInfo: DeviceInfo
 
+    private val tabProbePolicy = TabAndRootProbePolicy(MainTab.COMPANION)
+
     private var suppressControlCallbacks = false
     private var currentConfig = VirtualCamConfig()
     private var serviceRunning = false
     private var probedRecamStatus = RecamRuntimeStatus()
     private var lastSnapshot = StreamStatusSnapshot()
+    private var lastCompanionState = CompanionService.getConnectionStateSnapshot()
     private var cachedEndpoints: List<LocalEndpointInfo> = emptyList()
+    private var cachedAdbDebugState: AdbDebugState = AdbDebugState.UNKNOWN
     private var lastRenderedPeers: List<ConnectedPeerCardModel>? = null
-    private var diagnosticsExpanded = false
+    private var hasLivePreviewFrame = false
+    private var companionDiagnosticsExpanded = false
+    private var rootDiagnosticsExpanded = false
+    private var hasPromptedNotifPermissionOnce = false
 
-    private val companionRunningListener = CompanionService.RunningStateListener {
+    private val companionConnectionListener = CompanionService.ConnectionStateListener { state ->
         runOnUiThread {
             if (!isDestroyed && !isFinishing) {
-                refreshCompanionCard()
+                lastCompanionState = state
+                renderCompanionHero(state)
                 renderDiagnosticsIfExpanded()
             }
         }
     }
 
-    private val requestNotifPermissionAndStart = registerForActivityResult(
+    private val requestNotifPermissionAndStartCompanion = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) {
-        refreshPermissionAndPowerChips()
-        // Proceed with starting foreground service regardless; notification displays if granted
+    ) { granted ->
+        hasPromptedNotifPermissionOnce = true
+        refreshCompanionChecklist()
+        if (!granted && !isNotificationPermissionGranted()) {
+            showNotificationSettingsFallbackDialog(
+                onContinueStart = { startCompanionServiceNow() },
+            )
+            return@registerForActivityResult
+        }
+        startCompanionServiceNow()
+    }
+
+    private val requestNotifPermissionAndStartVirtualCam = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasPromptedNotifPermissionOnce = true
+        refreshCompanionChecklist()
+        if (!granted && !isNotificationPermissionGranted()) {
+            showNotificationSettingsFallbackDialog(
+                onContinueStart = { RemoteCamForegroundService.start(this) },
+            )
+            return@registerForActivityResult
+        }
         RemoteCamForegroundService.start(this)
     }
 
     private val requestNotifPermissionOnly = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) {
-        refreshPermissionAndPowerChips()
+    ) { granted ->
+        hasPromptedNotifPermissionOnce = true
+        refreshCompanionChecklist()
         renderDiagnosticsIfExpanded()
+        if (!granted && !isNotificationPermissionGranted()) {
+            openAppNotificationSettings()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,12 +143,18 @@ class MainActivity : AppCompatActivity() {
         localDeviceInfo = DeviceIdentityResolver.resolve(this)
         currentConfig = ServiceStateBus.loadConfig(this)
 
+        // Cold start ALWAYS defaults to Page 1 (Companion, root-free) and NEVER probes Root.
+        tabProbePolicy.onColdStart()
+
         renderLocalDeviceCard()
         bindConfigToUi(currentConfig)
         setupListeners()
+        selectTab(MainTab.COMPANION, syncBottomNav = true)
+
+        refreshCompanionHero()
+        refreshCompanionChecklist()
         refreshLocalEndpoints()
-        refreshPermissionAndPowerChips()
-        refreshCompanionCard()
+        renderRootEnvironmentCard()
         renderStatus(lastSnapshot.copy(config = currentConfig, listenPort = currentConfig.listenPort))
         observeServiceFlows()
     }
@@ -116,24 +162,28 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         ServiceStateBus.setUiForeground(true)
-        CompanionBridge.addRunningStateListener(companionRunningListener)
+        updatePreviewVisibilityFlag()
+        CompanionBridge.addConnectionStateListener(companionConnectionListener)
+        refreshCompanionHero()
+        refreshCompanionChecklist()
         refreshLocalEndpoints()
-        refreshPermissionAndPowerChips()
-        refreshCompanionCard()
-        if (!ServiceStateBus.status.value.serviceRunning) {
-            probeRecamStatusAsync()
-        }
+        renderRootEnvironmentCard()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshPermissionAndPowerChips()
-        refreshCompanionCard()
+        refreshCompanionHero()
+        refreshCompanionChecklist()
+        if (tabProbePolicy.onResume(virtualCamRunning = ServiceStateBus.status.value.serviceRunning)) {
+            probeRecamStatusAsync()
+        } else {
+            renderRootEnvironmentCard()
+        }
         renderDiagnosticsIfExpanded()
     }
 
     override fun onStop() {
-        CompanionBridge.removeRunningStateListener(companionRunningListener)
+        CompanionBridge.removeConnectionStateListener(companionConnectionListener)
         ServiceStateBus.setUiForeground(false)
         super.onStop()
     }
@@ -148,36 +198,303 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyWindowInsets() {
-        val baseScrollBottom = binding.contentContainer.paddingBottom
-        ViewCompat.setOnApplyWindowInsetsListener(binding.rootCoordinator) { _, insets ->
+        val baseCompanionBottom = binding.pageCompanionContent.paddingBottom
+        val baseRootBottom = binding.pageRootContent.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { _, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             binding.appBarLayout.updatePadding(top = systemBars.top)
-            binding.contentContainer.updatePadding(
-                bottom = baseScrollBottom + maxOf(systemBars.bottom, ime.bottom),
-            )
+            binding.bottomNavigation.updatePadding(bottom = systemBars.bottom)
+            val imeExtra = (ime.bottom - systemBars.bottom).coerceAtLeast(0)
+            binding.pageCompanionContent.updatePadding(bottom = baseCompanionBottom + imeExtra)
+            binding.pageRootContent.updatePadding(bottom = baseRootBottom + imeExtra)
             insets
         }
     }
 
+    private fun selectTab(tab: MainTab, syncBottomNav: Boolean) {
+        val shouldProbeRoot = tabProbePolicy.onSelectTab(
+            tab = tab,
+            virtualCamRunning = ServiceStateBus.status.value.serviceRunning,
+        )
+
+        val isCompanion = tab == MainTab.COMPANION
+        binding.scrollPageCompanion.visibility = if (isCompanion) View.VISIBLE else View.GONE
+        binding.scrollPageRoot.visibility = if (isCompanion) View.GONE else View.VISIBLE
+
+        if (syncBottomNav) {
+            val targetItemId = if (isCompanion) R.id.nav_companion else R.id.nav_root_enhance
+            if (binding.bottomNavigation.selectedItemId != targetItemId) {
+                binding.bottomNavigation.selectedItemId = targetItemId
+            }
+        }
+
+        updateToolbarSubtitle()
+        updatePreviewVisibilityFlag()
+
+        if (isCompanion) {
+            refreshCompanionHero()
+            refreshCompanionChecklist()
+        } else {
+            refreshLocalEndpoints()
+            applyEngineAdaptiveUi(currentConfig.engine)
+            renderRootEnvironmentCard()
+            if (shouldProbeRoot) {
+                probeRecamStatusAsync()
+            }
+        }
+        renderDiagnosticsIfExpanded()
+    }
+
+    private fun updateToolbarSubtitle() {
+        if (tabProbePolicy.currentTab == MainTab.COMPANION) {
+            binding.tvToolbarSubtitle.setText(R.string.toolbar_subtitle_companion)
+        } else {
+            val engineShort = getString(
+                if (currentConfig.engine == VirtualCamEngine.SYSTEM_RECAM) R.string.engine_short_recam
+                else R.string.engine_short_lsposed,
+            )
+            val effectivePort = if (serviceRunning) lastSnapshot.listenPort else currentConfig.listenPort
+            binding.tvToolbarSubtitle.text = getString(R.string.toolbar_subtitle_format, engineShort, effectivePort)
+        }
+    }
+
     private fun probeRecamStatusAsync() {
+        if (tabProbePolicy.rootProbeInFlight) return
+        tabProbePolicy.markProbeStarted()
+        renderRootEnvironmentCard()
+
         lifecycleScope.launch {
             val probed = withContext(Dispatchers.IO) {
                 RecamEngineManager.queryStatus()
             }
             probedRecamStatus = probed
+            tabProbePolicy.markProbeCompleted()
+
             if (currentConfig.engine == VirtualCamEngine.SYSTEM_RECAM &&
                 !serviceRunning &&
                 probed.active &&
                 probed.hooksInstalled > 0 &&
                 probed.feederRunning
             ) {
-                // Re-attach UI/foreground service to the detached uid=0 ReCam daemon surviving background cleanups.
+                // Re-attach foreground service to a detached uid=0 ReCam daemon surviving background cleanups.
                 RemoteCamForegroundService.start(this@MainActivity)
             }
+            renderRootEnvironmentCard()
             renderEngineBanner(lastSnapshot)
-            refreshPermissionAndPowerChips()
             renderDiagnosticsIfExpanded()
+        }
+    }
+
+    // =========================================================================
+    // Page 1: Companion Hero & 4-Item Root-Free Checklist & Local Device Card
+    // =========================================================================
+
+    private fun refreshCompanionHero() {
+        lastCompanionState = CompanionBridge.getConnectionState()
+        renderCompanionHero(lastCompanionState)
+    }
+
+    private fun renderCompanionHero(state: CompanionService.ConnectionState) {
+        if (!state.running) {
+            setCompanionHeroPill(getString(R.string.companion_pill_stopped), StatusTone.NEUTRAL)
+            binding.tvCompanionStatusHeadline.setText(R.string.companion_status_stopped)
+            binding.tvCompanionHeroSubtitle.setText(R.string.companion_subtitle_stopped)
+            styleHeroActionButton(
+                button = binding.btnToggleCompanionService,
+                running = false,
+                startTextRes = R.string.btn_start_companion,
+                stopTextRes = R.string.btn_stop_companion,
+            )
+            return
+        }
+
+        styleHeroActionButton(
+            button = binding.btnToggleCompanionService,
+            running = true,
+            startTextRes = R.string.btn_start_companion,
+            stopTextRes = R.string.btn_stop_companion,
+        )
+
+        when {
+            state.activeSubscriberCount > 0 -> {
+                setCompanionHeroPill(getString(R.string.companion_pill_connected), StatusTone.ACTIVE)
+                binding.tvCompanionStatusHeadline.text = getString(
+                    R.string.companion_status_connected_subscribers,
+                    state.activeSubscriberCount,
+                )
+                binding.tvCompanionHeroSubtitle.text = getString(
+                    R.string.companion_subtitle_connected,
+                    maxOf(state.activeClientCount, state.activeSubscriberCount),
+                    state.activeSubscriberCount,
+                )
+            }
+
+            state.activeClientCount > 0 -> {
+                setCompanionHeroPill(getString(R.string.companion_pill_connected), StatusTone.ACTIVE)
+                binding.tvCompanionStatusHeadline.text = getString(
+                    R.string.companion_status_connected_clients,
+                    state.activeClientCount,
+                )
+                binding.tvCompanionHeroSubtitle.text = getString(
+                    R.string.companion_subtitle_connected,
+                    state.activeClientCount,
+                    state.activeSubscriberCount,
+                )
+            }
+
+            else -> {
+                setCompanionHeroPill(getString(R.string.companion_pill_running), StatusTone.WAITING)
+                binding.tvCompanionStatusHeadline.setText(R.string.companion_status_waiting)
+                binding.tvCompanionHeroSubtitle.setText(R.string.companion_subtitle_waiting)
+            }
+        }
+    }
+
+    private fun setCompanionHeroPill(label: String, tone: StatusTone) {
+        val (bgRes, fgRes) = statusColors(tone)
+        val bgColor = ContextCompat.getColor(this, bgRes)
+        val fgColor = ContextCompat.getColor(this, fgRes)
+        binding.companionHeroStatusPill.backgroundTintList = ColorStateList.valueOf(bgColor)
+        binding.companionHeroStatusDot.backgroundTintList = ColorStateList.valueOf(fgColor)
+        binding.tvCompanionHeroStatusPill.text = label
+        binding.tvCompanionHeroStatusPill.setTextColor(fgColor)
+    }
+
+    private fun startCompanionWithPermissionCheck() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isNotificationPermissionGranted()) {
+            val shouldExplain = ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+            if (hasPromptedNotifPermissionOnce && !shouldExplain) {
+                showNotificationSettingsFallbackDialog(
+                    onContinueStart = { startCompanionServiceNow() },
+                )
+                return
+            }
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.notif_permission_title)
+                .setMessage(R.string.companion_notif_permission_message)
+                .setPositiveButton(R.string.notif_permission_allow) { _, _ ->
+                    requestNotifPermissionAndStartCompanion.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                .setNegativeButton(R.string.notif_permission_later) { _, _ ->
+                    startCompanionServiceNow()
+                }
+                .show()
+            return
+        }
+        startCompanionServiceNow()
+    }
+
+    private fun startCompanionServiceNow() {
+        CompanionBridge.startService(this)
+        Toast.makeText(this, R.string.companion_started_toast, Toast.LENGTH_SHORT).show()
+        refreshCompanionHero()
+        renderDiagnosticsIfExpanded()
+    }
+
+    private fun showNotificationSettingsFallbackDialog(onContinueStart: () -> Unit) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.notif_permission_title)
+            .setMessage(R.string.notif_permission_denied_settings_message)
+            .setPositiveButton(R.string.notif_permission_open_settings) { _, _ ->
+                openAppNotificationSettings()
+            }
+            .setNegativeButton(R.string.notif_permission_later) { _, _ ->
+                onContinueStart()
+            }
+            .show()
+    }
+
+    private fun refreshCompanionChecklist() {
+        var readyCount = 0
+
+        // 1. Foreground notification permission
+        val notifReady = isNotificationPermissionGranted()
+        if (notifReady) readyCount++
+        binding.tvCheckNotifDesc.setText(
+            if (notifReady) R.string.check_notif_desc_ready else R.string.check_notif_desc_pending,
+        )
+        binding.tvCheckNotifBadge.setText(
+            if (notifReady) R.string.checklist_badge_ready else R.string.checklist_badge_pending,
+        )
+        applyPillColors(
+            binding.tvCheckNotifBadge,
+            if (notifReady) StatusTone.ACTIVE else StatusTone.WAITING,
+        )
+
+        // 2. Notification access
+        val listenerReady = CompanionBridge.isNotificationAccessGranted(this)
+        if (listenerReady) readyCount++
+        binding.tvCheckListenerDesc.setText(
+            if (listenerReady) R.string.check_listener_desc_ready else R.string.check_listener_desc_pending,
+        )
+        binding.tvCheckListenerBadge.setText(
+            if (listenerReady) R.string.checklist_badge_ready else R.string.checklist_badge_pending,
+        )
+        applyPillColors(
+            binding.tvCheckListenerBadge,
+            if (listenerReady) StatusTone.ACTIVE else StatusTone.NEUTRAL,
+        )
+
+        // 3. Battery optimization whitelist
+        val batteryReady = isIgnoringBatteryOptimizations()
+        if (batteryReady) readyCount++
+        binding.tvCheckBatteryDesc.setText(
+            if (batteryReady) R.string.check_battery_desc_ready else R.string.check_battery_desc_pending,
+        )
+        binding.tvCheckBatteryBadge.setText(
+            if (batteryReady) R.string.checklist_badge_ready else R.string.checklist_badge_pending,
+        )
+        applyPillColors(
+            binding.tvCheckBatteryBadge,
+            if (batteryReady) StatusTone.ACTIVE else StatusTone.NEUTRAL,
+        )
+
+        // 4. Read-only Wireless Debugging / ADB status
+        val adbState = AdbDebugStatusReader.readFromSystem(this)
+        cachedAdbDebugState = adbState
+        if (AdbDebugStatusReader.isWirelessReady(adbState)) readyCount++
+        when (adbState) {
+            AdbDebugState.USB_AND_WIRELESS_ENABLED -> {
+                binding.tvCheckAdbDesc.setText(R.string.check_adb_desc_both)
+                binding.tvCheckAdbBadge.setText(R.string.checklist_badge_ready)
+                applyPillColors(binding.tvCheckAdbBadge, StatusTone.ACTIVE)
+            }
+
+            AdbDebugState.WIRELESS_ENABLED -> {
+                binding.tvCheckAdbDesc.setText(R.string.check_adb_desc_wireless)
+                binding.tvCheckAdbBadge.setText(R.string.checklist_badge_ready)
+                applyPillColors(binding.tvCheckAdbBadge, StatusTone.ACTIVE)
+            }
+
+            AdbDebugState.USB_ONLY_ENABLED -> {
+                binding.tvCheckAdbDesc.setText(R.string.check_adb_desc_usb_only)
+                binding.tvCheckAdbBadge.setText(R.string.checklist_badge_usb_only)
+                applyPillColors(binding.tvCheckAdbBadge, StatusTone.WAITING)
+            }
+
+            AdbDebugState.DISABLED -> {
+                binding.tvCheckAdbDesc.setText(R.string.check_adb_desc_disabled)
+                binding.tvCheckAdbBadge.setText(R.string.checklist_badge_off)
+                applyPillColors(binding.tvCheckAdbBadge, StatusTone.NEUTRAL)
+            }
+
+            AdbDebugState.UNKNOWN -> {
+                binding.tvCheckAdbDesc.setText(R.string.check_adb_desc_unknown)
+                binding.tvCheckAdbBadge.setText(R.string.checklist_badge_check)
+                applyPillColors(binding.tvCheckAdbBadge, StatusTone.NEUTRAL)
+            }
+        }
+
+        if (readyCount >= 4) {
+            binding.tvChecklistSummaryPill.setText(R.string.checklist_summary_ready)
+            applyPillColors(binding.tvChecklistSummaryPill, StatusTone.ACTIVE)
+        } else {
+            binding.tvChecklistSummaryPill.text = getString(R.string.checklist_summary_pending, readyCount)
+            applyPillColors(binding.tvChecklistSummaryPill, StatusTone.NEUTRAL)
         }
     }
 
@@ -197,6 +514,13 @@ class MainActivity : AppCompatActivity() {
             model.startsWith(vendor, ignoreCase = true) -> model
             else -> getString(R.string.local_device_vendor_model_format, vendor, model)
         }
+
+        binding.tvLocalAppIdentity.text = getString(
+            R.string.local_device_app_identity_format,
+            BuildConfig.APPLICATION_ID,
+            BuildConfig.VERSION_NAME,
+            BuildConfig.VERSION_CODE,
+        )
 
         binding.tvBrandMonogram.text = info.brand.monogram
         val (badgeBgRes, badgeFgRes) = brandBadgeColors(info.brand.brandKey)
@@ -245,6 +569,87 @@ class MainActivity : AppCompatActivity() {
         else -> R.color.brand_default_bg to R.color.brand_default_fg
     }
 
+    // =========================================================================
+    // Page 2: Gentle Root Environment Card, Virtual Cam Hero & Engine Controls
+    // =========================================================================
+
+    private fun renderRootEnvironmentCard() {
+        val probing = tabProbePolicy.rootProbeInFlight
+        val probed = tabProbePolicy.rootProbed || serviceRunning
+        val recam = if (serviceRunning) lastSnapshot.recamStatus else probedRecamStatus
+        val lsposedActive = ModuleStatus.isModuleActive()
+
+        binding.btnDetectRootEnv.isEnabled = !probing
+        binding.btnDetectRootEnv.setText(if (probing) R.string.env_detecting else R.string.btn_detect_env)
+
+        // LSPosed badge (pure in-process check, zero su cost)
+        binding.tvEnvLsposedBadge.setText(
+            if (lsposedActive) R.string.env_lsposed_active else R.string.env_lsposed_inactive,
+        )
+        applyPillColors(
+            binding.tvEnvLsposedBadge,
+            if (lsposedActive) StatusTone.ACTIVE else StatusTone.NEUTRAL,
+        )
+
+        if (probing) {
+            binding.tvEnvRootBadge.setText(R.string.env_detecting)
+            applyPillColors(binding.tvEnvRootBadge, StatusTone.WAITING)
+            binding.tvEnvRecamBadge.setText(R.string.env_detecting)
+            applyPillColors(binding.tvEnvRecamBadge, StatusTone.WAITING)
+            binding.tvRootGentleGuide.setText(R.string.env_gentle_guide_probing)
+            binding.tvRootGentleGuide.visibility = View.VISIBLE
+            return
+        }
+
+        if (!probed) {
+            binding.tvEnvRootBadge.setText(R.string.env_not_probed)
+            applyPillColors(binding.tvEnvRootBadge, StatusTone.NEUTRAL)
+            binding.tvEnvRecamBadge.setText(R.string.env_not_probed)
+            applyPillColors(binding.tvEnvRecamBadge, StatusTone.NEUTRAL)
+            binding.tvRootGentleGuide.visibility = View.GONE
+            return
+        }
+
+        // Root status
+        val rootOk = recam.rootAvailable
+        binding.tvEnvRootBadge.setText(if (rootOk) R.string.env_root_ok else R.string.env_root_missing)
+        applyPillColors(
+            binding.tvEnvRootBadge,
+            if (rootOk) StatusTone.ACTIVE else StatusTone.NEUTRAL,
+        )
+
+        // ReCam injection status
+        when {
+            !recam.errorMessage.isNullOrBlank() -> {
+                binding.tvEnvRecamBadge.setText(R.string.env_recam_error)
+                applyPillColors(binding.tvEnvRecamBadge, StatusTone.WAITING)
+            }
+
+            recam.active && recam.hooksInstalled > 0 && recam.feederRunning -> {
+                binding.tvEnvRecamBadge.text = getString(R.string.env_recam_running, recam.hooksInstalled)
+                applyPillColors(binding.tvEnvRecamBadge, StatusTone.ACTIVE)
+            }
+
+            rootOk -> {
+                binding.tvEnvRecamBadge.setText(R.string.env_recam_ready)
+                applyPillColors(binding.tvEnvRecamBadge, StatusTone.WAITING)
+            }
+
+            else -> {
+                binding.tvEnvRecamBadge.setText(R.string.env_recam_need_root)
+                applyPillColors(binding.tvEnvRecamBadge, StatusTone.NEUTRAL)
+            }
+        }
+
+        // Gentle guidance card when neither Root nor LSPosed is available (neutral tone, never red alarm)
+        if (!rootOk && !lsposedActive) {
+            binding.tvRootGentleGuide.setText(R.string.env_gentle_guide_no_root_no_lsposed)
+            binding.tvRootGentleGuide.visibility = View.VISIBLE
+        } else {
+            binding.tvRootGentleGuide.visibility = View.GONE
+        }
+    }
+
     private fun bindConfigToUi(cfg: VirtualCamConfig) {
         suppressControlCallbacks = true
         try {
@@ -262,8 +667,6 @@ class MainActivity : AppCompatActivity() {
                     R.string.desc_engine_lsposed
                 },
             )
-            binding.tvRecamLifecycleHint.visibility =
-                if (cfg.engine == VirtualCamEngine.SYSTEM_RECAM) View.VISIBLE else View.GONE
 
             val lensBtnId = when (cfg.lensFilter) {
                 LensFilterMode.ALL -> R.id.btnLensAll
@@ -287,10 +690,45 @@ class MainActivity : AppCompatActivity() {
             binding.toggleGroupRotation.check(rotBtnId)
 
             updateHeaderAndBadges(cfg)
-            updateHapticStatusPill(cfg.hapticSyncEnabled)
+            applyEngineAdaptiveUi(cfg.engine)
         } finally {
             suppressControlCallbacks = false
         }
+    }
+
+    private fun applyEngineAdaptiveUi(engine: VirtualCamEngine) {
+        val policy = VirtualCamUiPolicy.resolve(
+            engine = engine,
+            hasLivePreviewFrame = hasLivePreviewFrame,
+        )
+
+        // 1. Haptic sync switch: disabled & dimmed in LSPosed mode
+        binding.switchHapticSyncEnabled.isEnabled = policy.hapticSwitchEnabled
+        binding.rowHapticSync.alpha = if (policy.hapticSwitchEnabled) 1.0f else 0.52f
+        binding.tvHapticSyncDesc.setText(
+            if (policy.hapticOnlyRecamHintVisible) {
+                R.string.desc_haptic_sync_recam_only
+            } else {
+                R.string.desc_haptic_sync_enabled
+            },
+        )
+        updateHapticStatusPill(
+            enabled = currentConfig.hapticSyncEnabled,
+            supportedByEngine = policy.hapticSwitchEnabled,
+        )
+
+        // 2. Live preview card: collapse/hide in ReCam mode unless a real local preview frame exists
+        binding.cardLivePreview.visibility = if (policy.previewCardVisible) View.VISIBLE else View.GONE
+        updatePreviewVisibilityFlag()
+    }
+
+    private fun updatePreviewVisibilityFlag() {
+        val onRootTab = tabProbePolicy.currentTab == MainTab.ROOT_ENHANCE
+        val policy = VirtualCamUiPolicy.resolve(
+            engine = currentConfig.engine,
+            hasLivePreviewFrame = hasLivePreviewFrame,
+        )
+        ServiceStateBus.previewVisible = ServiceStateBus.uiForeground && onRootTab && policy.previewCardVisible
     }
 
     private fun updateHeaderAndBadges(cfg: VirtualCamConfig) {
@@ -298,7 +736,7 @@ class MainActivity : AppCompatActivity() {
             if (cfg.engine == VirtualCamEngine.SYSTEM_RECAM) R.string.engine_short_recam
             else R.string.engine_short_lsposed,
         )
-        binding.toolbar.subtitle = getString(R.string.toolbar_subtitle_format, engineShort, cfg.listenPort)
+        updateToolbarSubtitle()
         binding.tvHeroEngineChip.text = engineShort
         binding.tvHeroEngineChip.backgroundTintList = ColorStateList.valueOf(
             resolveThemeColor(com.google.android.material.R.attr.colorSecondaryContainer),
@@ -309,7 +747,12 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun updateHapticStatusPill(enabled: Boolean) {
+    private fun updateHapticStatusPill(enabled: Boolean, supportedByEngine: Boolean) {
+        if (!supportedByEngine) {
+            binding.tvHapticStatusPill.setText(R.string.haptic_state_recam_only)
+            applyPillColors(binding.tvHapticStatusPill, StatusTone.NEUTRAL)
+            return
+        }
         binding.tvHapticStatusPill.setText(
             if (enabled) R.string.haptic_state_on else R.string.haptic_state_off,
         )
@@ -320,6 +763,97 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
+        // Bottom navigation tabs
+        binding.bottomNavigation.setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_companion -> {
+                    selectTab(MainTab.COMPANION, syncBottomNav = false)
+                    true
+                }
+
+                R.id.nav_root_enhance -> {
+                    selectTab(MainTab.ROOT_ENHANCE, syncBottomNav = false)
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        // Shared toolbar Refresh button (respects strict Root-free guarantee on Page 1!)
+        binding.btnToolbarRefresh.setOnClickListener {
+            refreshCompanionHero()
+            refreshCompanionChecklist()
+            if (tabProbePolicy.currentTab == MainTab.ROOT_ENHANCE) {
+                refreshLocalEndpoints()
+                if (tabProbePolicy.onExplicitRefresh(virtualCamRunning = serviceRunning)) {
+                    probeRecamStatusAsync()
+                } else {
+                    renderRootEnvironmentCard()
+                }
+            }
+            renderDiagnosticsIfExpanded()
+        }
+
+        // Page 1: Companion service toggle
+        binding.btnToggleCompanionService.setOnClickListener {
+            if (CompanionBridge.isServiceRunning()) {
+                CompanionBridge.stopService(this)
+                Toast.makeText(this, R.string.companion_stopped_toast, Toast.LENGTH_SHORT).show()
+                refreshCompanionHero()
+                renderDiagnosticsIfExpanded()
+            } else {
+                startCompanionWithPermissionCheck()
+            }
+        }
+
+        // Page 1: 4-item root-free permission & environment checklist clicks
+        binding.rowCheckNotif.setOnClickListener {
+            onChecklistNotificationRowClicked()
+        }
+
+        binding.rowCheckListener.setOnClickListener {
+            openNotificationListenerSettings()
+        }
+
+        binding.rowCheckBattery.setOnClickListener {
+            openBatteryOptimizationWhitelist()
+        }
+
+        binding.rowCheckAdb.setOnClickListener {
+            openDeveloperOptionsSettings()
+        }
+
+        // Page 1: Collapsible guide & full diagnostics
+        binding.rowToggleCompanionDiag.setOnClickListener {
+            companionDiagnosticsExpanded = !companionDiagnosticsExpanded
+            binding.panelCompanionDiag.visibility = if (companionDiagnosticsExpanded) View.VISIBLE else View.GONE
+            binding.tvToggleCompanionDiag.setText(
+                if (companionDiagnosticsExpanded) {
+                    R.string.collapse_companion_guide_and_diag
+                } else {
+                    R.string.expand_companion_guide_and_diag
+                },
+            )
+            binding.ivExpandCompanionDiag.animate()
+                .rotation(if (companionDiagnosticsExpanded) 180f else 0f)
+                .setDuration(180L)
+                .start()
+            renderDiagnosticsIfExpanded()
+        }
+
+        binding.btnCopyCompanionDiagnostics.setOnClickListener {
+            copyDiagnosticsToClipboard()
+        }
+
+        // Page 2: Detect Environment button
+        binding.btnDetectRootEnv.setOnClickListener {
+            if (tabProbePolicy.onDetectEnvironmentClicked()) {
+                probeRecamStatusAsync()
+            }
+        }
+
+        // Page 2: Virtual camera receiver toggle
         binding.btnToggleService.setOnClickListener {
             if (serviceRunning) {
                 RemoteCamForegroundService.stop(this)
@@ -328,14 +862,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val refreshAction: (View) -> Unit = {
+        binding.btnRefreshIps.setOnClickListener {
             refreshLocalEndpoints()
-            refreshPermissionAndPowerChips()
-            refreshCompanionCard()
-            probeRecamStatusAsync()
+            if (tabProbePolicy.onExplicitRefresh(virtualCamRunning = serviceRunning)) {
+                probeRecamStatusAsync()
+            }
         }
-        binding.btnRefreshIps.setOnClickListener(refreshAction)
-        binding.btnToolbarRefresh.setOnClickListener(refreshAction)
 
         binding.toggleGroupEngine.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (suppressControlCallbacks || !isChecked) return@addOnButtonCheckedListener
@@ -353,13 +885,12 @@ class MainActivity : AppCompatActivity() {
                     R.string.desc_engine_lsposed
                 },
             )
-            binding.tvRecamLifecycleHint.visibility =
-                if (engine == VirtualCamEngine.SYSTEM_RECAM) View.VISIBLE else View.GONE
 
             updateConfig(currentConfig.copy(engine = engine))
             updateHeaderAndBadges(currentConfig)
+            applyEngineAdaptiveUi(engine)
             renderEngineBanner(lastSnapshot.copy(config = currentConfig))
-            refreshPermissionAndPowerChips()
+            renderRootEnvironmentCard()
             renderDiagnosticsIfExpanded()
 
             if (serviceRunning) {
@@ -373,7 +904,7 @@ class MainActivity : AppCompatActivity() {
                     getString(R.string.engine_switched_restarting_toast, label),
                     Toast.LENGTH_SHORT,
                 ).show()
-            } else if (engine == VirtualCamEngine.SYSTEM_RECAM) {
+            } else if (engine == VirtualCamEngine.SYSTEM_RECAM && tabProbePolicy.onDetectEnvironmentClicked()) {
                 probeRecamStatusAsync()
             }
         }
@@ -406,8 +937,9 @@ class MainActivity : AppCompatActivity() {
 
         binding.switchHapticSyncEnabled.setOnCheckedChangeListener { _, isChecked ->
             if (suppressControlCallbacks) return@setOnCheckedChangeListener
+            if (currentConfig.engine != VirtualCamEngine.SYSTEM_RECAM) return@setOnCheckedChangeListener
             updateConfig(currentConfig.copy(hapticSyncEnabled = isChecked))
-            updateHapticStatusPill(isChecked)
+            updateHapticStatusPill(enabled = isChecked, supportedByEngine = true)
             renderDiagnosticsIfExpanded()
             if (serviceRunning) {
                 Toast.makeText(
@@ -456,72 +988,103 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.chipNotifStatus.setOnClickListener {
-            if (!isNotificationPermissionGranted() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                requestNotifPermissionOnly.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-
-        binding.chipNotifListenerStatus.setOnClickListener {
-            openNotificationListenerSettings()
-        }
-
-        binding.chipBatteryStatus.setOnClickListener {
-            openBatteryOptimizationSettings()
-        }
-
-        binding.btnToggleCompanionService.setOnClickListener {
-            if (CompanionBridge.isServiceRunning()) {
-                CompanionBridge.stopService(this)
-                Toast.makeText(this, R.string.companion_stopped_toast, Toast.LENGTH_SHORT).show()
-            } else {
-                CompanionBridge.startService(this)
-                Toast.makeText(this, R.string.companion_started_toast, Toast.LENGTH_SHORT).show()
-            }
-            refreshCompanionCard()
-            renderDiagnosticsIfExpanded()
-        }
-
-        binding.btnOpenNotifListenerSettings.setOnClickListener {
-            openNotificationListenerSettings()
-        }
-
-        binding.rowToggleDiagnostics.setOnClickListener {
-            diagnosticsExpanded = !diagnosticsExpanded
-            binding.panelDiagnostics.visibility = if (diagnosticsExpanded) View.VISIBLE else View.GONE
-            binding.tvToggleDiagnostics.setText(
-                if (diagnosticsExpanded) R.string.collapse_guide_and_diag else R.string.expand_guide_and_diag,
+        // Page 2: Collapsible guide & full diagnostics
+        binding.rowToggleRootDiag.setOnClickListener {
+            rootDiagnosticsExpanded = !rootDiagnosticsExpanded
+            binding.panelRootDiag.visibility = if (rootDiagnosticsExpanded) View.VISIBLE else View.GONE
+            binding.tvToggleRootDiag.setText(
+                if (rootDiagnosticsExpanded) {
+                    R.string.collapse_root_guide_and_diag
+                } else {
+                    R.string.expand_root_guide_and_diag
+                },
             )
-            binding.ivExpandChevron.animate()
-                .rotation(if (diagnosticsExpanded) 180f else 0f)
+            binding.ivExpandRootDiag.animate()
+                .rotation(if (rootDiagnosticsExpanded) 180f else 0f)
                 .setDuration(180L)
                 .start()
             renderDiagnosticsIfExpanded()
         }
 
-        binding.btnCopyDiagnostics.setOnClickListener {
-            val diag = buildDiagnosticsText()
-            val cm = getSystemService(ClipboardManager::class.java)
-            cm?.setPrimaryClip(ClipData.newPlainText(getString(R.string.clipboard_label_diagnostics), diag))
-            Toast.makeText(this, R.string.diagnostics_copied_toast, Toast.LENGTH_SHORT).show()
+        binding.btnCopyRootDiagnostics.setOnClickListener {
+            copyDiagnosticsToClipboard()
         }
     }
 
-    private fun openBatteryOptimizationSettings() {
-        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    // =========================================================================
+    // Permissions & System Settings Navigation (Safe Fallbacks)
+    // =========================================================================
+
+    private fun onChecklistNotificationRowClicked() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isNotificationPermissionGranted()) {
+            val shouldExplain = ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+            if (!hasPromptedNotifPermissionOnce || shouldExplain) {
+                requestNotifPermissionOnly.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        openAppNotificationSettings()
+    }
+
+    private fun openAppNotificationSettings() {
+        val primary = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
         val launched = runCatching {
-            startActivity(intent)
+            startActivity(primary)
+            true
+        }.getOrDefault(false) || runCatching {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+            )
             true
         }.getOrDefault(false)
+
+        if (!launched) {
+            Toast.makeText(this, R.string.notif_settings_unavailable_toast, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openBatteryOptimizationWhitelist() {
+        val launched = if (!isIgnoringBatteryOptimizations()) {
+            runCatching {
+                val requestIntent = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName"),
+                )
+                startActivity(requestIntent)
+                true
+            }.getOrDefault(false) || launchBatterySettingsListFallback()
+        } else {
+            launchBatterySettingsListFallback()
+        }
         if (!launched) {
             Toast.makeText(this, R.string.battery_settings_unavailable_toast, Toast.LENGTH_SHORT).show()
         }
     }
 
+    private fun launchBatterySettingsListFallback(): Boolean {
+        return runCatching {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            true
+        }.getOrDefault(false) || runCatching {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+            )
+            true
+        }.getOrDefault(false)
+    }
+
     private fun openNotificationListenerSettings() {
-        val intent = CompanionBridge.buildNotificationListenerSettingsIntent()
         val launched = runCatching {
-            startActivity(intent)
+            startActivity(CompanionBridge.buildNotificationListenerSettingsIntent())
+            true
+        }.getOrDefault(false) || runCatching {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
             true
         }.getOrDefault(false)
         if (!launched) {
@@ -529,30 +1092,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshCompanionCard() {
-        val running = CompanionBridge.isServiceRunning()
-        binding.tvCompanionStatusPill.setText(
-            if (running) R.string.companion_pill_running else R.string.companion_pill_stopped,
-        )
-        applyPillColors(
-            binding.tvCompanionStatusPill,
-            if (running) StatusTone.ACTIVE else StatusTone.NEUTRAL,
-        )
-        binding.tvCompanionSummary.setText(
-            if (running) R.string.companion_summary_running else R.string.companion_summary_stopped,
-        )
-        binding.btnToggleCompanionService.setText(
-            if (running) R.string.btn_stop_companion else R.string.btn_start_companion,
-        )
+    private fun openDeveloperOptionsSettings() {
+        val launched = runCatching {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+            true
+        }.getOrDefault(false) || runCatching {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            Toast.makeText(this, R.string.dev_settings_unavailable_toast, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun startReceiverWithPermissionCheck() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isNotificationPermissionGranted()) {
+            val shouldExplain = ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+            if (hasPromptedNotifPermissionOnce && !shouldExplain) {
+                showNotificationSettingsFallbackDialog(
+                    onContinueStart = { RemoteCamForegroundService.start(this) },
+                )
+                return
+            }
             MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.notif_permission_title)
                 .setMessage(R.string.notif_permission_message)
                 .setPositiveButton(R.string.notif_permission_allow) { _, _ ->
-                    requestNotifPermissionAndStart.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    requestNotifPermissionAndStartVirtualCam.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
                 .setNegativeButton(R.string.notif_permission_later) { _, _ ->
                     RemoteCamForegroundService.start(this)
@@ -564,11 +1133,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isNotificationPermissionGranted(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
-        return ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.POST_NOTIFICATIONS,
-        ) == PackageManager.PERMISSION_GRANTED
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            runCatching {
+                NotificationManagerCompat.from(this).areNotificationsEnabled()
+            }.getOrDefault(true)
+        }
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
@@ -576,52 +1150,6 @@ class MainActivity : AppCompatActivity() {
             val pm = getSystemService(PowerManager::class.java)
             pm?.isIgnoringBatteryOptimizations(packageName) == true
         }.getOrDefault(false)
-    }
-
-    private fun refreshPermissionAndPowerChips() {
-        val notifOk = isNotificationPermissionGranted()
-        binding.chipNotifStatus.setText(
-            if (notifOk) R.string.status_perm_notif_granted else R.string.status_perm_notif_missing,
-        )
-        styleStatusChip(binding.chipNotifStatus, if (notifOk) StatusTone.ACTIVE else StatusTone.WAITING)
-
-        val notifListenerOk = CompanionBridge.isNotificationAccessGranted(this)
-        binding.chipNotifListenerStatus.setText(
-            if (notifListenerOk) R.string.status_perm_notif_listener_granted
-            else R.string.status_perm_notif_listener_missing,
-        )
-        styleStatusChip(
-            binding.chipNotifListenerStatus,
-            if (notifListenerOk) StatusTone.ACTIVE else StatusTone.NEUTRAL,
-        )
-
-        val batteryOk = isIgnoringBatteryOptimizations()
-        binding.chipBatteryStatus.setText(
-            if (batteryOk) R.string.status_battery_unrestricted else R.string.status_battery_optimized,
-        )
-        styleStatusChip(binding.chipBatteryStatus, if (batteryOk) StatusTone.ACTIVE else StatusTone.NEUTRAL)
-
-        if (currentConfig.engine == VirtualCamEngine.SYSTEM_RECAM) {
-            val recam = if (serviceRunning) lastSnapshot.recamStatus else probedRecamStatus
-            val rootOk = recam.rootAvailable
-            binding.chipEnginePermStatus.setText(
-                if (rootOk) R.string.status_engine_pill_root_ok else R.string.status_engine_pill_root_missing,
-            )
-            styleStatusChip(binding.chipEnginePermStatus, if (rootOk) StatusTone.ACTIVE else StatusTone.INACTIVE)
-        } else {
-            val modOk = ModuleStatus.isModuleActive()
-            binding.chipEnginePermStatus.setText(
-                if (modOk) R.string.status_engine_pill_lsposed_ok else R.string.status_engine_pill_lsposed_missing,
-            )
-            styleStatusChip(binding.chipEnginePermStatus, if (modOk) StatusTone.ACTIVE else StatusTone.INACTIVE)
-        }
-    }
-
-    private fun styleStatusChip(chip: Chip, tone: StatusTone) {
-        val (bgRes, fgRes) = statusColors(tone)
-        chip.chipBackgroundColor = ColorStateList.valueOf(ContextCompat.getColor(this, bgRes))
-        chip.setTextColor(ContextCompat.getColor(this, fgRes))
-        chip.chipStrokeWidth = 0f
     }
 
     private fun updateConfig(newConfig: VirtualCamConfig) {
@@ -640,13 +1168,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 launch {
                     ServiceStateBus.previewBitmap.collect { bmp ->
-                        if (bmp != null && !bmp.isRecycled) {
+                        val live = bmp != null && !bmp.isRecycled
+                        hasLivePreviewFrame = live
+                        if (live) {
                             binding.ivPreview.setImageBitmap(bmp)
                             binding.tvPreviewPlaceholder.visibility = View.GONE
                         } else {
                             binding.ivPreview.setImageDrawable(null)
                             binding.tvPreviewPlaceholder.visibility = View.VISIBLE
                         }
+                        applyEngineAdaptiveUi(currentConfig.engine)
                     }
                 }
             }
@@ -672,8 +1203,11 @@ class MainActivity : AppCompatActivity() {
             val active = ModuleStatus.isModuleActive()
             if (active) {
                 setBannerStyle(getString(R.string.status_module_active), StatusTone.ACTIVE)
+                binding.tvModuleStatus.visibility = View.VISIBLE
             } else {
-                setBannerStyle(getString(R.string.status_module_inactive), StatusTone.INACTIVE)
+                // Gentle neutral hint rather than alarming red banner
+                setBannerStyle(getString(R.string.status_module_inactive), StatusTone.NEUTRAL)
+                binding.tvModuleStatus.visibility = View.VISIBLE
             }
             binding.tvJpegWarning.visibility = View.GONE
             return
@@ -683,17 +1217,23 @@ class MainActivity : AppCompatActivity() {
         if (snap.serviceRunning && recam.jpegFallbackWarning) {
             binding.tvJpegWarning.visibility = View.VISIBLE
             binding.tvJpegWarning.backgroundTintList =
-                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.status_inactive_bg))
-            binding.tvJpegWarning.setTextColor(ContextCompat.getColor(this, R.color.status_inactive))
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.status_waiting_bg))
+            binding.tvJpegWarning.setTextColor(ContextCompat.getColor(this, R.color.status_waiting))
         } else {
             binding.tvJpegWarning.visibility = View.GONE
         }
 
+        if (!snap.serviceRunning && !tabProbePolicy.rootProbed) {
+            binding.tvModuleStatus.visibility = View.GONE
+            return
+        }
+
+        binding.tvModuleStatus.visibility = View.VISIBLE
         when {
             !recam.errorMessage.isNullOrBlank() -> {
                 setBannerStyle(
                     getString(R.string.status_recam_error, recam.errorMessage),
-                    StatusTone.INACTIVE,
+                    StatusTone.WAITING,
                 )
             }
 
@@ -713,7 +1253,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             !recam.rootAvailable -> {
-                setBannerStyle(getString(R.string.status_recam_no_root), StatusTone.INACTIVE)
+                // Gentle neutral tone when Root is not granted (avoid alarming full red banner)
+                setBannerStyle(getString(R.string.status_recam_no_root), StatusTone.NEUTRAL)
             }
 
             !snap.serviceRunning -> {
@@ -749,16 +1290,21 @@ class MainActivity : AppCompatActivity() {
         serviceRunning = snap.serviceRunning
         val effectivePort = if (snap.serviceRunning) snap.listenPort else currentConfig.listenPort
         updateHeaderAndBadges(currentConfig.copy(listenPort = effectivePort))
+        renderRootEnvironmentCard()
         renderEngineBanner(snap)
         renderConnectedDevices(snap)
-        refreshPermissionAndPowerChips()
         renderDiagnosticsIfExpanded()
 
         if (!snap.serviceRunning) {
             setHeroPill(getString(R.string.hero_pill_stopped), StatusTone.NEUTRAL)
             binding.tvServiceStatus.text = getString(R.string.status_service_stopped)
             binding.tvHeroSubtitle.text = getString(R.string.hero_subtitle_stopped)
-            styleToggleButton(running = false)
+            styleHeroActionButton(
+                button = binding.btnToggleService,
+                running = false,
+                startTextRes = R.string.btn_start_service,
+                stopTextRes = R.string.btn_stop_service,
+            )
             binding.tvStreamMetrics.visibility = View.GONE
             binding.tvCodecBadge.visibility = View.GONE
             binding.tvPreviewOverlay.visibility = View.GONE
@@ -766,7 +1312,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        styleToggleButton(running = true)
+        styleHeroActionButton(
+            button = binding.btnToggleService,
+            running = true,
+            startTextRes = R.string.btn_start_service,
+            stopTextRes = R.string.btn_stop_service,
+        )
         if (snap.streamActive) {
             val codecLabel = localizedCodecName(snap.codecName)
             val peer = snap.clientAddress ?: "iPhone"
@@ -827,7 +1378,7 @@ class MainActivity : AppCompatActivity() {
                 !snap.recamStatus.errorMessage.isNullOrBlank()
             setHeroPill(
                 getString(if (hasEngineError) R.string.hero_pill_attention else R.string.hero_pill_listening),
-                if (hasEngineError) StatusTone.INACTIVE else StatusTone.WAITING,
+                StatusTone.WAITING,
             )
             binding.tvServiceStatus.text = getString(R.string.status_service_waiting, effectivePort)
             binding.tvHeroSubtitle.text = getString(R.string.hero_subtitle_listening, effectivePort)
@@ -848,23 +1399,28 @@ class MainActivity : AppCompatActivity() {
         binding.tvHeroStatusPill.setTextColor(fgColor)
     }
 
-    private fun styleToggleButton(running: Boolean) {
+    private fun styleHeroActionButton(
+        button: MaterialButton,
+        running: Boolean,
+        startTextRes: Int,
+        stopTextRes: Int,
+    ) {
         if (running) {
             val bg = resolveThemeColor(com.google.android.material.R.attr.colorErrorContainer)
             val fg = resolveThemeColor(com.google.android.material.R.attr.colorOnErrorContainer)
-            binding.btnToggleService.setText(R.string.btn_stop_service)
-            binding.btnToggleService.setIconResource(R.drawable.ic_m3_stop)
-            binding.btnToggleService.backgroundTintList = ColorStateList.valueOf(bg)
-            binding.btnToggleService.setTextColor(fg)
-            binding.btnToggleService.iconTint = ColorStateList.valueOf(fg)
+            button.setText(stopTextRes)
+            button.setIconResource(R.drawable.ic_m3_stop)
+            button.backgroundTintList = ColorStateList.valueOf(bg)
+            button.setTextColor(fg)
+            button.iconTint = ColorStateList.valueOf(fg)
         } else {
             val bg = resolveThemeColor(androidx.appcompat.R.attr.colorPrimary)
             val fg = resolveThemeColor(com.google.android.material.R.attr.colorOnPrimary)
-            binding.btnToggleService.setText(R.string.btn_start_service)
-            binding.btnToggleService.setIconResource(R.drawable.ic_m3_play)
-            binding.btnToggleService.backgroundTintList = ColorStateList.valueOf(bg)
-            binding.btnToggleService.setTextColor(fg)
-            binding.btnToggleService.iconTint = ColorStateList.valueOf(fg)
+            button.setText(startTextRes)
+            button.setIconResource(R.drawable.ic_m3_play)
+            button.backgroundTintList = ColorStateList.valueOf(bg)
+            button.setTextColor(fg)
+            button.iconTint = ColorStateList.valueOf(fg)
         }
     }
 
@@ -994,21 +1550,44 @@ class MainActivity : AppCompatActivity() {
         renderDiagnosticsIfExpanded()
     }
 
-    private fun renderDiagnosticsIfExpanded() {
-        if (!diagnosticsExpanded) return
-        binding.tvDiagnosticsContent.text = buildDiagnosticsText()
+    private fun copyDiagnosticsToClipboard() {
+        val diag = buildDiagnosticsText()
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText(getString(R.string.clipboard_label_diagnostics), diag))
+        Toast.makeText(this, R.string.diagnostics_copied_toast, Toast.LENGTH_SHORT).show()
     }
 
-    private fun buildDiagnosticsText(): String = DeviceCardPresentation.buildDiagnosticsSummary(
-        deviceInfo = localDeviceInfo,
-        snapshot = lastSnapshot.copy(config = currentConfig),
-        probedRecam = probedRecamStatus,
-        endpoints = cachedEndpoints,
-        notificationsGranted = isNotificationPermissionGranted(),
-        ignoringBatteryOptimizations = isIgnoringBatteryOptimizations(),
-        companionRunning = CompanionBridge.isServiceRunning(),
-        notificationListenerGranted = CompanionBridge.isNotificationAccessGranted(this),
-    )
+    private fun renderDiagnosticsIfExpanded() {
+        if (!companionDiagnosticsExpanded && !rootDiagnosticsExpanded) return
+        val diag = buildDiagnosticsText()
+        if (companionDiagnosticsExpanded) {
+            binding.tvCompanionDiagnosticsContent.text = diag
+        }
+        if (rootDiagnosticsExpanded) {
+            binding.tvRootDiagnosticsContent.text = diag
+        }
+    }
+
+    private fun buildDiagnosticsText(): String {
+        val companionState = CompanionBridge.getConnectionState()
+        return DeviceCardPresentation.buildDiagnosticsSummary(
+            deviceInfo = localDeviceInfo,
+            snapshot = lastSnapshot.copy(config = currentConfig),
+            probedRecam = probedRecamStatus,
+            endpoints = cachedEndpoints,
+            notificationsGranted = isNotificationPermissionGranted(),
+            ignoringBatteryOptimizations = isIgnoringBatteryOptimizations(),
+            companionRunning = companionState.running,
+            notificationListenerGranted = CompanionBridge.isNotificationAccessGranted(this),
+            appPackageName = BuildConfig.APPLICATION_ID,
+            appVersionLabel = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            companionActiveClients = companionState.activeClientCount,
+            companionActiveSubscribers = companionState.activeSubscriberCount,
+            adbDebugState = cachedAdbDebugState,
+            rootProbed = tabProbePolicy.rootProbed,
+            lsposedActive = ModuleStatus.isModuleActive(),
+        )
+    }
 
     private fun applyPillColors(view: TextView, tone: StatusTone) {
         val (bgRes, fgRes) = statusColors(tone)

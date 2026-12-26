@@ -1,5 +1,6 @@
 package com.fengkaobanli.scrcpycam.device
 
+import com.fengkaobanli.scrcpycam.companion.CompanionBridge
 import com.fengkaobanli.scrcpycam.stream.LensFilterMode
 import com.fengkaobanli.scrcpycam.stream.LocalEndpointInfo
 import com.fengkaobanli.scrcpycam.stream.RecamRuntimeStatus
@@ -124,6 +125,13 @@ object DeviceCardPresentation {
         ignoringBatteryOptimizations: Boolean,
         companionRunning: Boolean = false,
         notificationListenerGranted: Boolean = false,
+        appPackageName: String = CompanionBridge.PACKAGE_NAME,
+        appVersionLabel: String = "v1.2.0 (3)",
+        companionActiveClients: Int = 0,
+        companionActiveSubscribers: Int = 0,
+        adbDebugState: AdbDebugState = AdbDebugState.UNKNOWN,
+        rootProbed: Boolean = true,
+        lsposedActive: Boolean = false,
     ): String {
         val recam = if (snapshot.serviceRunning) snapshot.recamStatus else probedRecam
         val engineName = if (snapshot.config.engine == VirtualCamEngine.SYSTEM_RECAM) {
@@ -136,21 +144,33 @@ object DeviceCardPresentation {
         } else {
             endpoints.joinToString(", ") { "${it.label} ${it.ipAddress}:${snapshot.config.listenPort}" }
         }
+        val companionSessionText = when {
+            !companionRunning -> ""
+            companionActiveSubscribers > 0 -> " · 活跃订阅 $companionActiveSubscribers / 连接 $companionActiveClients"
+            companionActiveClients > 0 -> " · 活跃连接 $companionActiveClients"
+            else -> " · 等待 iOS 连接"
+        }
         return buildString {
+            appendLine("应用标识：$appPackageName · $appVersionLabel")
             appendLine("设备名称：${deviceInfo.deviceName}")
             appendLine("设备厂商：${deviceInfo.brand.canonicalName}（原始：${deviceInfo.rawManufacturer.ifBlank { "-" }} / ${deviceInfo.rawBrand.ifBlank { "-" }}）")
             appendLine("设备型号：${deviceInfo.formattedModelWithCode}")
             appendLine("系统版本：${deviceInfo.androidVersionLabel}${deviceInfo.primaryAbi?.let { " · $it" } ?: ""}")
+            appendLine("伴生服务：${if (companionRunning) "运行中" else "已停止"} · localabstract:scrcpy_companion · 协议 v3$companionSessionText")
+            appendLine("调试开关：${AdbDebugStatusReader.diagnosticsLabel(adbDebugState)}")
             appendLine("接收服务：${if (snapshot.serviceRunning) "运行中" else "已停止"} · 端口 ${snapshot.config.listenPort} · 引擎 $engineName")
-            appendLine("伴生服务：${if (companionRunning) "运行中" else "已停止"} · localabstract:scrcpy_companion · 协议 v3")
             appendLine("虚拟相机：${if (snapshot.config.enabled) "已开启" else "直通放行"} · 镜头 ${formatLensLabel(snapshot.config.lensFilter)} · 震动同步 ${if (snapshot.config.hapticSyncEnabled) "开启" else "关闭"}")
-            if (snapshot.config.engine == VirtualCamEngine.SYSTEM_RECAM) {
+            if (rootProbed || snapshot.serviceRunning) {
                 appendLine(
-                    "ReCam 状态：Root=${yesNo(recam.rootAvailable)} · 注入=${yesNo(recam.active)}（${recam.hooksInstalled} 钩子）· Feeder=${yesNo(recam.feederRunning)}"
+                    "Root / LSPosed：Root=${yesNo(recam.rootAvailable)} · ReCam 注入=${yesNo(recam.active)}（${recam.hooksInstalled} 钩子）· Feeder=${yesNo(recam.feederRunning)} · LSPosed=${if (lsposedActive) "已激活" else "未激活"}"
                 )
-                appendLine(
-                    "帧统计：发布 ${recam.publishedFrames} / 消费 ${recam.consumedFrames} / 过滤 ${recam.filteredOutFrames}"
-                )
+                if (snapshot.config.engine == VirtualCamEngine.SYSTEM_RECAM) {
+                    appendLine(
+                        "帧统计：发布 ${recam.publishedFrames} / 消费 ${recam.consumedFrames} / 过滤 ${recam.filteredOutFrames}"
+                    )
+                }
+            } else {
+                appendLine("Root / LSPosed：未探测（当前停留在免 Root 基础伴生页）")
             }
             appendLine("监听地址：$endpointText")
             append("权限与省电：通知${if (notificationsGranted) "已授权" else "未授权"} · 通知使用权${if (notificationListenerGranted) "已授权" else "未授权"} · 电池优化${if (ignoringBatteryOptimizations) "不受限制" else "系统受控"}")

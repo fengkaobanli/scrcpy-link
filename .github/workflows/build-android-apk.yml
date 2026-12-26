@@ -1,4 +1,4 @@
-name: Build Android Cam Receiver APK
+name: Build Android Companion APK
 
 on:
   push:
@@ -17,7 +17,7 @@ on:
 
 jobs:
   build-android:
-    name: Test & Build Android APK
+    name: Test, Lint & Build Android Companion APK
     runs-on: ubuntu-latest
 
     defaults:
@@ -42,29 +42,31 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Run Unit Tests & Assemble Debug/Release APKs
-        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+      - name: Run Unit Tests, Lint & Assemble Debug/Release APKs
+        run: ./gradlew testDebugUnitTest lintVitalRelease assembleDebug assembleRelease --stacktrace
 
       - name: Rename APKs for clear distribution
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/scrcpy-cam-debug.apk
-          cp app/build/outputs/apk/release/app-release.apk dist/scrcpy-cam-release.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/scrcpy-link-companion-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/scrcpy-link-companion-release.apk
           ls -lh dist/
 
-      - name: Upload Android APK Artifacts
+      - name: Upload Android Companion APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: scrcpy-cam-android-apk
+          name: scrcpy-link-companion-apk
+          retention-days: 7
           path: |
-            android-cam/dist/scrcpy-cam-debug.apk
-            android-cam/dist/scrcpy-cam-release.apk
+            android-cam/dist/scrcpy-link-companion-debug.apk
+            android-cam/dist/scrcpy-link-companion-release.apk
           if-no-files-found: error
 
       - name: Upload Unit Test Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: android-cam-unit-test-report
+          name: scrcpy-link-companion-unit-test-report
+          retention-days: 7
           path: android-cam/app/build/reports/tests/testDebugUnitTest/
           if-no-files-found: ignore

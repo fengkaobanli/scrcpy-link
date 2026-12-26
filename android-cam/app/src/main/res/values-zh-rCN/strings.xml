@@ -1,0 +1,241 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Scrcpy Link 伴生</string>
+    <string name="xposed_description">Scrcpy Link 安卓伴生应用与可选虚拟相机模块。免 Root 即可通过 ADB 协同桌面图标、应用分身、实时通知、媒体控制与设备状态；另可选开启系统级 ReCam（Root）或 LSPosed 虚拟相机，空闲自动透明直通物理镜头。</string>
+
+    <!-- Bottom Navigation Tabs & Toolbar -->
+    <string name="tab_companion">基础伴生</string>
+    <string name="tab_root_enhance">Root 增强</string>
+    <string name="toolbar_subtitle_companion">免 Root 协同 · localabstract:scrcpy_companion</string>
+    <string name="toolbar_subtitle_format">%1$s · 端口 %2$d</string>
+    <string name="cd_brand_logo">Scrcpy Link 伴生徽标</string>
+    <string name="cd_refresh_status">刷新状态与环境检测</string>
+    <string name="cd_toggle_details">展开或收起使用说明与诊断详情</string>
+
+    <!-- Page 1: Companion Hero (Root-Free) -->
+    <string name="companion_hero_socket_badge">ADB · v3</string>
+    <string name="companion_pill_connected">已连接</string>
+    <string name="companion_pill_running">运行待命</string>
+    <string name="companion_pill_stopped">未启动</string>
+    <string name="companion_status_stopped">未启动</string>
+    <string name="companion_status_waiting">服务运行中 · 等待 iOS 连接</string>
+    <string name="companion_status_connected_subscribers">已连接 iOS（%1$d 个活跃订阅）</string>
+    <string name="companion_status_connected_clients">已连接 iOS（%1$d 个活跃连接）</string>
+    <string name="companion_subtitle_stopped">纯免 Root 运行，启动后即可供 iPhone / iPad 端 Scrcpy Link 通过 ADB 同步桌面主题图标、分身应用、实时通知、媒体控制与设备状态。</string>
+    <string name="companion_subtitle_waiting">正在监听 localabstract:scrcpy_companion（协议 v3），无需开放 Wi-Fi 端口，等待 iPhone / iPad 通过 ADB 连接。</string>
+    <string name="companion_subtitle_connected">正在与 iOS 端实时协同（localabstract:scrcpy_companion · 协议 v3 · %1$d 连接 / %2$d 订阅）。</string>
+    <string name="btn_start_companion">启动伴生服务</string>
+    <string name="btn_stop_companion">停止伴生服务</string>
+    <string name="companion_started_toast">伴生服务已启动（scrcpy_companion v3）</string>
+    <string name="companion_stopped_toast">伴生服务已停止</string>
+
+    <!-- Page 1: 4-Item Root-Free Permission & Environment Checklist -->
+    <string name="section_companion_checklist">免 Root 权限与环境自检</string>
+    <string name="checklist_summary_ready">全部就绪</string>
+    <string name="checklist_summary_pending">已就绪 %1$d / 4</string>
+    <string name="checklist_badge_ready">已就绪</string>
+    <string name="checklist_badge_pending">待配置</string>
+    <string name="checklist_badge_usb_only">仅 USB</string>
+    <string name="checklist_badge_off">未开启</string>
+    <string name="checklist_badge_check">去查看</string>
+
+    <string name="check_notif_title">前台通知权限</string>
+    <string name="check_notif_desc_ready">已开启 · 通知栏实时显示服务状态与一键停止入口</string>
+    <string name="check_notif_desc_pending">点击授权通知权限，保障前台服务状态清晰可见</string>
+
+    <string name="check_listener_title">通知使用权</string>
+    <string name="check_listener_desc_ready">已开启 · 支持同步实时通知与系统媒体播放控制</string>
+    <string name="check_listener_desc_pending">点击开启通知使用权，解锁 iOS 端通知与媒体协同</string>
+
+    <string name="check_battery_title">电池优化白名单</string>
+    <string name="check_battery_desc_ready">不受限制 · 有效降低后台长时间连接被系统冻结的概率</string>
+    <string name="check_battery_desc_pending">点击一键申请忽略电池优化，保持后台稳定协同</string>
+
+    <string name="check_adb_title">无线调试 / ADB 开关状态</string>
+    <string name="check_adb_desc_both">无线调试与 USB 调试均已开启</string>
+    <string name="check_adb_desc_wireless">无线调试已开启</string>
+    <string name="check_adb_desc_usb_only">仅 USB 调试已开启 · 无线协同建议前往开发者选项开启无线调试</string>
+    <string name="check_adb_desc_disabled">调试开关未开启 · 点击前往开发者选项开启</string>
+    <string name="check_adb_desc_unknown">系统限制读取状态 · 点击前往开发者选项确认</string>
+
+    <string name="battery_settings_unavailable_toast">未找到系统电池优化设置页面，请在系统设置中手动关闭本应用省电限制</string>
+    <string name="notif_listener_settings_unavailable_toast">未找到系统通知使用权设置页面，请在系统设置中手动开启本应用的通知使用权</string>
+    <string name="dev_settings_unavailable_toast">无法直接打开开发者选项，请先在系统设置中开启开发者模式</string>
+    <string name="notif_settings_unavailable_toast">无法打开本应用通知设置页面</string>
+
+    <!-- Page 1: Local Device Overview Card -->
+    <string name="section_local_device">本机设备概览</string>
+    <string name="local_device_vendor_model_format">%1$s · %2$s</string>
+    <string name="local_device_app_identity_format">%1$s · v%2$s (%3$d)</string>
+
+    <!-- Page 2: Gentle Root / LSPosed Environment Check Card -->
+    <string name="section_root_env">Root / LSPosed 环境检测</string>
+    <string name="btn_detect_env">检测环境</string>
+    <string name="env_detecting">检测中…</string>
+    <string name="env_not_probed">未检测</string>
+    <string name="env_item_root">Root 权限（su）</string>
+    <string name="env_item_recam">ReCam 系统级注入</string>
+    <string name="env_item_lsposed">LSPosed 模块激活</string>
+    <string name="env_root_ok">可用</string>
+    <string name="env_root_missing">未授权</string>
+    <string name="env_recam_running">运行中（%1$d 钩子）</string>
+    <string name="env_recam_ready">已就绪</string>
+    <string name="env_recam_need_root">需要 Root</string>
+    <string name="env_recam_error">状态异常</string>
+    <string name="env_lsposed_active">已激活</string>
+    <string name="env_lsposed_inactive">未激活</string>
+    <string name="env_gentle_guide_no_root_no_lsposed">当前尚未检测到 Root 权限或已激活的 LSPosed 模块。虚拟相机注入需要 Root（推荐系统级 ReCam，免勾选作用域）或 LSPosed 环境；如果只需应用图标、分身、通知与媒体协同，可直接在「基础伴生」页免 Root 使用。</string>
+    <string name="env_gentle_guide_probing">正在按需检测 Root 权限（su）、ReCam 系统级注入与 LSPosed 模块状态…</string>
+
+    <!-- Page 2: Virtual Camera Hero & Engine Status -->
+    <string name="hero_pill_stopped">已停止</string>
+    <string name="hero_pill_listening">监听中</string>
+    <string name="hero_pill_streaming">推流中</string>
+    <string name="hero_pill_connected_bypass">已连接 · 直通</string>
+    <string name="hero_pill_attention">需关注</string>
+    <string name="hero_port_badge">TCP %1$d</string>
+    <string name="hero_subtitle_stopped">点击下方按钮启动虚拟相机接收服务，随时准备接收远程相机推流与震动同步</string>
+    <string name="hero_subtitle_listening">正在监听端口 %1$d，等待 iPhone 连接；空闲时自动保持本机物理相机直通</string>
+    <string name="hero_subtitle_streaming">正在接收来自 %1$s 的实时视频流</string>
+    <string name="hero_subtitle_bypassed">已连接 %1$s，当前虚拟相机接管已关闭，正在直通本机物理相机</string>
+
+    <string name="status_module_active">LSPosed 模块已激活</string>
+    <string name="status_module_inactive">LSPosed 模块未激活（请在 LSPosed 管理器中启用 Scrcpy Link 伴生 并勾选目标应用）</string>
+    <string name="status_recam_running">系统级 ReCam 运行中 · 已注入 %1$d 个钩子 · Feeder 正常 · 镜头：%2$s</string>
+    <string name="status_recam_ready_stopped">系统级 ReCam 已就绪 · Root 正常 · 等待启动服务</string>
+    <string name="status_recam_starting">正在启动系统级 ReCam（Root 注入与 Feeder 初始化）…</string>
+    <string name="status_recam_no_root">未检测到 Root 权限（系统级 ReCam 需要 Root，可授权或切换为 LSPosed 模式）</string>
+    <string name="status_recam_partial">系统级 ReCam 状态异常 · Root：%1$s · 注入：%2$s（%3$d 钩子）· Feeder：%4$s</string>
+    <string name="status_recam_error">系统级 ReCam 异常：%1$s</string>
+    <string name="status_jpeg_warning">当前 iPhone 端推送的是 JPEG 帧，硬件转码不可用；请在 iPhone 端切换为 H.265 全 I 帧、H.264 或 RAW NV12 模式以获得低延迟高清画质</string>
+
+    <string name="state_yes">正常</string>
+    <string name="state_no">未就绪</string>
+
+    <!-- Virtual Camera Service Status -->
+    <string name="status_service_stopped">虚拟相机接收服务未启动</string>
+    <string name="status_service_waiting">正在监听端口 %1$d · 等待 iPhone 连接</string>
+    <string name="status_service_streaming">正在接收推流（%1$s）</string>
+    <string name="status_service_bypassed">已连接 %1$s（物理相机直通）</string>
+
+    <!-- Action Buttons -->
+    <string name="btn_start_service">启动虚拟相机服务</string>
+    <string name="btn_stop_service">停止虚拟相机服务</string>
+    <string name="btn_copy">复制</string>
+    <string name="btn_apply_port">应用</string>
+    <string name="btn_refresh_ips">刷新</string>
+    <string name="btn_copy_diagnostics">复制完整整机诊断</string>
+
+    <!-- Card Section Titles -->
+    <string name="section_connection">SCAM 监听地址（在 iPhone 端填写）</string>
+    <string name="section_connected_devices">已连接对端设备</string>
+    <string name="section_preview">实时画面预览</string>
+    <string name="section_settings">相机与震动控制</string>
+    <string name="section_usage">使用说明</string>
+    <string name="section_diagnostics">完整整机诊断</string>
+
+    <!-- Connected Devices Card -->
+    <string name="connected_count_format">%1$d 台在线</string>
+    <string name="connected_count_empty">暂无连接</string>
+    <string name="empty_devices_running_title">正在等待远程设备连接</string>
+    <string name="empty_devices_running_desc">在 iPhone 端 Scrcpy Link 输入上方本机监听地址即可开始推流，无连接时自动直通本机物理相机</string>
+    <string name="empty_devices_stopped_title">服务未启动，暂无连接设备</string>
+    <string name="empty_devices_stopped_desc">先点击顶部「启动虚拟相机服务」，即可在端口 %1$d 等待 iPhone 端接入</string>
+
+    <!-- Preview Card -->
+    <string name="preview_placeholder">暂无 iPhone 视频流\n请先启动虚拟相机服务，并在 iPhone 端 Scrcpy Link 开始推流</string>
+    <string name="preview_placeholder_recam_streaming">系统级 ReCam 正在底层低延迟硬解直通推流\n可直接打开系统相机、微信扫一扫等应用查看虚拟画面</string>
+    <string name="preview_placeholder_recam_raw_streaming">系统级 ReCam 正在 RAW NV12 零解码无损直通推流\n可直接打开系统相机、微信扫一扫等应用查看虚拟画面</string>
+
+    <!-- Controls Card -->
+    <string name="label_engine_mode">虚拟相机引擎</string>
+    <string name="engine_recam">系统级 ReCam</string>
+    <string name="engine_lsposed">LSPosed 模块</string>
+    <string name="engine_short_recam">系统级 ReCam</string>
+    <string name="engine_short_lsposed">LSPosed</string>
+    <string name="desc_engine_recam">Root 直作用于系统 cameraserver，零 App 注入、免配作用域，全局生效且抗风控能力更强。</string>
+    <string name="desc_engine_lsposed">兼容原有 LSPosed 方案，仅对 LSPosed 作用域内勾选的目标应用生效。</string>
+
+    <string name="label_lens_filter">接管镜头范围（实时热切换）</string>
+    <string name="lens_all">全部镜头</string>
+    <string name="lens_front">仅前置</string>
+    <string name="lens_back">仅后置</string>
+    <string name="desc_lens_filter">按相机真实朝向过滤，未选中的镜头自动保持原机物理画面，无需重启相机服务。</string>
+
+    <string name="label_virtual_cam_enabled">启用虚拟相机接管</string>
+    <string name="desc_virtual_cam_enabled">关闭后立即透明放行，所有应用马上恢复本机物理相机</string>
+    <string name="label_haptic_sync_enabled">同步震动到 iPhone</string>
+    <string name="desc_haptic_sync_enabled">将本机打字、轻触与通知震动实时转发到 iPhone（EVT_HAPTIC），无连接时零额外耗电</string>
+    <string name="desc_haptic_sync_recam_only">仅系统级 ReCam（Root）支持震动同步</string>
+    <string name="haptic_state_on">已开启</string>
+    <string name="haptic_state_off">已关闭</string>
+    <string name="haptic_state_recam_only">仅 ReCam 支持</string>
+    <string name="haptic_sync_enabled_toast">已开启「同步震动到 iPhone」（实时生效）</string>
+    <string name="haptic_sync_disabled_toast">已关闭「同步震动到 iPhone」（实时生效）</string>
+    <string name="label_listen_port">TCP 监听端口</string>
+    <string name="label_rotation_override">画面额外旋转（实时热生效）</string>
+    <string name="label_mirror_horizontal">水平镜像翻转</string>
+    <string name="desc_mirror_horizontal">实时热生效，微信视频与前置自拍场景可随时一键翻转</string>
+
+    <string name="rot_auto">自动</string>
+    <string name="rot_0">0°</string>
+    <string name="rot_90">90°</string>
+    <string name="rot_180">180°</string>
+    <string name="rot_270">270°</string>
+
+    <!-- Collapsible Guides & Diagnostics -->
+    <string name="expand_companion_guide_and_diag">查看免 Root 伴生说明与整机诊断</string>
+    <string name="collapse_companion_guide_and_diag">收起使用说明与整机诊断</string>
+    <string name="expand_root_guide_and_diag">查看 Root 增强说明与整机诊断</string>
+    <string name="collapse_root_guide_and_diag">收起使用说明与整机诊断</string>
+    <string name="diagnostics_copied_toast">已复制完整整机诊断信息</string>
+    <string name="clipboard_label_diagnostics">Scrcpy Link 伴生诊断信息</string>
+    <string name="clipboard_label_endpoint">Scrcpy Link 伴生监听地址</string>
+
+    <string name="companion_usage_guide">1. 纯免 Root 协同：点击「启动伴生服务」即可在 localabstract:scrcpy_companion（协议 v3）监听，无需开放任何 Wi-Fi 端口。\n2. 在 iPhone / iPad 端 Scrcpy Link 通过 USB 或无线 ADB 连接后，即可同步本机真实桌面主题图标、应用分身、实时通知、媒体播放控制、音量调节与电池/网络遥测。\n3. 建议开启「通知使用权」解锁通知与媒体控制，并加入「电池优化白名单」防止长时间协同被系统冻结。\n4. 停留在「基础伴生」页期间不会执行任何 su 或 Root 检测。</string>
+
+    <string name="root_usage_guide">1. 系统级 ReCam（Root，推荐）：直接作用于系统 cameraserver，无需在 LSPosed 勾选目标应用，兼容 SELinux Enforcing 设备；点击「启动虚拟相机服务」并授予 Root 权限即可全局生效。\n2. LSPosed 模式：在 LSPosed 管理器启用 Scrcpy Link 伴生（com.fengkaobanli.scrcpylink）并勾选目标应用后强行停止目标应用；注意仅系统级 ReCam（Root）支持震动同步（EVT_HAPTIC）。\n3. Android 15+ 保活与省电：已适配 dataSync 前台服务超时优雅释放；仅活跃推流时按需持有 WakeLock，退入后台自动降频轮询。系统级 ReCam 模式下，从最近任务划掉应用卡片不会中断后台推流；如需彻底关闭底层服务并释放相机 Hook，请点击「停止虚拟相机服务」。\n4. 复制上方本机 IP:端口，在 iPhone 端 Scrcpy Link（推荐 H.265 全 I 帧 / H.264 / RAW NV12）开始推流即可替换画面；停止推流超过 3 秒或关闭接管后立即恢复真实物理镜头。</string>
+
+    <!-- Companion Service Notifications -->
+    <string name="companion_notification_listener_label">Scrcpy Link 伴生通知监听</string>
+    <string name="companion_notif_channel_name">Scrcpy Link 伴生协同服务</string>
+    <string name="companion_notif_channel_desc">通过 ADB 本地套接字向 iPhone / iPad 提供应用图标、分身、通知、媒体与设备状态协同</string>
+    <string name="companion_notif_title">Scrcpy Link 伴生运行中</string>
+    <string name="companion_notif_text">正在监听 localabstract:scrcpy_companion（协议 v3），支持多窗口应用与通知协同</string>
+
+    <!-- Virtual Camera Foreground Service Notifications -->
+    <string name="notif_channel_name">Scrcpy Link 虚拟相机服务</string>
+    <string name="notif_channel_desc">保持后台 TCP 视频流接收与虚拟相机引擎稳定运行</string>
+    <string name="notif_action_stop">停止</string>
+    <string name="notif_title_streaming">正在推流 %1$s · %2$.1f FPS (%3$dx%4$d)</string>
+    <string name="notif_title_streaming_with_bitrate">正在推流 %1$s · %2$.1f FPS · %3$s (%4$dx%5$d)</string>
+    <string name="notif_title_ready">Scrcpy Link %1$s 已就绪 (%2$s)</string>
+    <string name="notif_text_streaming">%1$s · %2$s · 来源 %3$s</string>
+    <string name="notif_text_waiting">等待 iPhone 推流 · 空闲直通物理相机 · 范围：%1$s</string>
+    <string name="notif_text_bypassed">已连接 %1$s · 虚拟相机已关闭（直通物理相机）</string>
+    <string name="notif_text_jpeg_warning">检测到 JPEG 推流无法转码，请在 iPhone 端切换为 H.265、H.264 或 RAW NV12 模式</string>
+
+    <!-- Notification Permission Dialogs -->
+    <string name="notif_permission_title">开启通知权限</string>
+    <string name="notif_permission_message">授予通知权限后，可在通知栏实时查看本机 IP、连接状态与帧率，并支持随时一键停止服务。</string>
+    <string name="companion_notif_permission_message">授予通知权限后，可在通知栏实时查看 Scrcpy Link 伴生服务的运行状态，并支持随时一键停止。</string>
+    <string name="notif_permission_denied_settings_message">当前通知权限已在系统设置中关闭。可前往应用通知设置开启，或继续直接启动服务。</string>
+    <string name="notif_permission_allow">去授权</string>
+    <string name="notif_permission_open_settings">前往设置</string>
+    <string name="notif_permission_later">仍要启动</string>
+
+    <!-- Toasts & Misc -->
+    <string name="copied_toast">已复制 %1$s</string>
+    <string name="invalid_port_toast">端口号必须在 1024 到 65535 之间</string>
+    <string name="port_applied_toast">监听端口已设置为 %1$d</string>
+    <string name="port_restarted_toast">监听端口已更新为 %1$d，正在重启服务</string>
+    <string name="engine_switched_restarting_toast">已切换为「%1$s」，正在重启服务</string>
+    <string name="lens_filter_applied_toast">接管范围已热切换为：%1$s</string>
+    <string name="no_ip_detected">未检测到可用的 IPv4 网络接口，请检查 Wi-Fi 或 EasyTier 连接</string>
+
+    <string name="codec_connected">已连接</string>
+    <string name="codec_none">无</string>
+    <string name="codec_h265">H.265 全 I 帧</string>
+    <string name="stream_metrics_format">%1$s · %2$dx%3$d · %4$.1f FPS</string>
+    <string name="stream_metrics_with_bitrate_format">%1$s · %2$dx%3$d · %4$.1f FPS · %5$s</string>
+</resources>

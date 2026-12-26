@@ -1,28 +1,51 @@
-# Scrcpy Cam (`android-cam`)
+# Scrcpy Link 伴生 / Scrcpy Link Companion (`android-cam`)
 
-Companion Android TCP receiver and LSPosed virtual camera module for `scrcpy-mobile`.
+Android Companion app (`com.fengkaobanli.scrcpylink`, `v1.2.0` / `versionCode 3`) for **Scrcpy Link** (`iOS / iPadOS`).
 
-## Features
-- **SCAM v1 TCP Receiver Foreground Service**: Listens on `0.0.0.0:19527` (configurable) for live H.264 Annex-B or JPEG frames pushed from iOS `Scrcpy Remote` over Wi-Fi or EasyTier/Tailscale VPN.
-- **Transparent Physical-Camera Bypass**: Exposes a fast local loopback relay (`127.0.0.1:19528`). When no iPhone stream is active (disconnected, idle >3000ms, or master switch turned off), target apps bypass the hook in <5ms and use the real physical camera natively.
-- **Camera1 + Camera2 / CameraX Virtual Camera**:
-  - Draws oriented, aspect-preserved frames to preview `Surface` / `SurfaceTexture` targets.
-  - Feeds exact-dimension **NV21** frames to Camera1 `PreviewCallback` / `PreviewCallbackWithBuffer` / `OneShotPreviewCallback`.
-  - Tracks Camera2 / CameraX `ImageReader` instances and injects stride-aligned **YUV_420_888** frames via `ImageWriter` (for QR code scanners such as WeChat, Alipay, ZXing, MLKit) plus **JPEG** still captures.
+## Dual-Tab Architecture (v1.2.0)
+
+### Tab 1 · Companion / 基础伴生 (Default Landing, 100% Root-Free)
+- **Zero Root Probing**: Cold start always opens Tab 1 and never executes `su` or ReCam checks while staying on Tab 1.
+- **Companion Service Hero Card**: One-tap start/stop with Android 13+ `POST_NOTIFICATIONS` permission check and live iOS client / subscriber count display.
+- **4-Item Root-Free Environment Checklist**:
+  1. Foreground Notification Permission (`POST_NOTIFICATIONS` / system notifications enabled)
+  2. Notification Access (`CompanionNotificationListener`)
+  3. Battery Optimization Whitelist (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` with graceful fallbacks)
+  4. Read-Only Wireless Debugging / ADB Status (`Settings.Global` `adb_enabled` & `adb_wifi_enabled`)
+- **Device Overview & Diagnostics**: Auto-resolved vendor/marketing model, `com.fengkaobanli.scrcpylink · v1.2.0 (3)` identity, collapsible guide, and one-tap copy full diagnostics.
+
+### Tab 2 · Root Tools / Root 增强 (On-Demand Root / ReCam / LSPosed)
+- **Strict On-Demand Root Probing**: Runs Root (`su`) / ReCam checks only on first entry to Tab 2, explicit Refresh / Detect Environment on Tab 2, or `onResume` while on Tab 2.
+- **Gentle Environment Status Card**: Displays Root (`su`), ReCam injection, and LSPosed module status without alarming red banners when Root/LSPosed are absent.
+- **Engine-Adaptive Controls**:
+  - **System ReCam (Root)**: Global `cameraserver` injection (SELinux Enforcing compatible), `EVT_HAPTIC (0x11)` haptic sync to iPhone, and automatically collapses the 216dp empty preview box when no local preview frame exists.
+  - **LSPosed Module**: App-scoped Camera1 + Camera2/CameraX virtual camera with live local preview; dims/disables the haptic sync toggle with an explicit ReCam-only hint.
+- **SCAM v1 TCP Receiver (`0.0.0.0:19527`)**: Supports H.265 All-I, H.264, RAW NV12, and automatic transparent physical-camera bypass when idle or disabled.
+
+## Component & Protocol Contract (iOS Alignment)
+
+- **Application ID**: `com.fengkaobanli.scrcpylink`
+- **Version**: `1.2.0` (`versionCode = 3`)
+- **Display Name**: `Scrcpy Link 伴生` (ZH) / `Scrcpy Link Companion` (EN)
+- **Companion Abstract Socket**: `localabstract:scrcpy_companion` (`PROTOCOL_VERSION = 3`, commands `PING`, `LIST`, `ICONS`, `SUBSCRIBE`, `CMD`, `STOP`)
+- **Exported Components** (preserving legacy class names for protocol & Xposed stability):
+  - `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService`
+  - `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener`
+  - `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity`
+- **Supported Service Actions**:
+  - Companion Start: `com.fengkaobanli.scrcpylink.action.COMPANION_START` (legacy compatible: `com.fengkaobanli.scrcpycam.action.COMPANION_START`, or null/empty action)
+  - Companion Stop: `com.fengkaobanli.scrcpylink.action.COMPANION_STOP` (legacy compatible: `com.fengkaobanli.scrcpycam.action.COMPANION_STOP`)
+  - Virtual Cam Start / Stop / Restart: `com.fengkaobanli.scrcpylink.action.{START,STOP,RESTART}` (legacy compatible: `com.fengkaobanli.scrcpycam.action.{START,STOP,RESTART}`)
+- **Self-Notification Loop Filter**: Automatically ignores notifications from `com.fengkaobanli.scrcpylink`, `com.fengkaobanli.scrcpycam`, and `com.scrcpy.remote.companion`.
 
 ## Build Locally
+
 ```bash
 cd android-cam
-./gradlew testDebugUnitTest assembleDebug assembleRelease
+./gradlew testDebugUnitTest lintVitalRelease assembleDebug assembleRelease
 ```
 
-## Installation & Testing on Rooted Android (LSPosed)
-1. Install `scrcpy-cam-release.apk` (or `scrcpy-cam-debug.apk`) on the Android phone.
-2. Open **LSPosed Manager** -> **Modules** -> enable **Scrcpy Cam**.
-3. In the module's scope list, enable:
-   - `Scrcpy Cam` (`com.fengkaobanli.scrcpycam`) — for active status self-check
-   - Target apps (e.g., WeChat `com.tencent.mm`, Alipay `com.eg.android.AlipayGphone`, Camera, browser)
-4. Force-stop the target apps (or reboot once).
-5. Open **Scrcpy Cam**, confirm **LSPosed Active**, tap **Start Receiver Service**, and copy the displayed `IP:19527` address (EasyTier/VPN or Wi-Fi).
-6. Start camera streaming from iOS `Scrcpy Remote` to that `IP:19527` and verify the live preview inside **Scrcpy Cam**.
-7. Open WeChat Scan / Alipay Scan / Camera — the iPhone camera feed appears and decodes QR codes. Stop streaming on iPhone and reopen the scanner to confirm physical camera bypass is restored automatically.
+CI workflow `.github/workflows/build-android-apk.yml` outputs:
+- `dist/scrcpy-link-companion-debug.apk`
+- `dist/scrcpy-link-companion-release.apk`
+- Artifact name: `scrcpy-link-companion-apk`
