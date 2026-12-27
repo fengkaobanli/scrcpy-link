@@ -58,8 +58,8 @@
 - **内嵌 Android 二进制职责区分（`scrcpy-app/ADBClient/`）**：
   - `scrcpy-server`（~715 KB）：供传统 `libscrcpy` / SDL3 主屏投屏推送运行；
   - `scrcpy-server-v52`（~717 KB）：供纯 Swift 原生多窗口虚拟屏引擎与解锁小窗推送至 `/data/local/tmp/scrcpy-server-v52.jar`；
-  - `scrcpy-app-helper`（~20 KB DEX，源码 `scrcpy-app/AndroidAppHelper/`）：未装伴生端时通过 `adb shell app_process` 拉取应用列表与图标的免安装兜底；
-  - `scrcpy-companion-apk`（~44 KB，源码 `scrcpy-app/AndroidCompanion/`）：旧版第 3 顺位独立伴生 APK 兜底资源。
+  - `scrcpy-app-helper`（~20 KB DEX，源码 `scrcpy-app/AndroidAppHelper/`）：未装伴生端时通过 `adb shell app_process` 拉取应用列表与图标的免安装兜底。
+  - 注：早期旧版内嵌独立伴生 APK `scrcpy-companion-apk` 与 `scrcpy-app/AndroidCompanion/` 已彻底移除，iOS 端唯一对接 `Scrcpy Link 伴生`（`com.fengkaobanli.scrcpylink`）。
 - **防 75s `commandLock` 锁饥饿铁律**：
   - `ADBClient.m` 内部持有全局 `NSRecursiveLock *commandLock`。对任何非回环目标发起 `adb connect` 前，**必须先执行无锁 TCP 预探活** `+preProbeTCPReachableForTarget:`，将不可达/黑洞 IP 挡在 `commandLock` 之外。
 - **HyperOS 锁屏探测 3s fail-open**：
@@ -118,7 +118,7 @@
 | 测试文件 | 覆盖范围 | CI 是否自动运行 |
 | --- | --- | :---: |
 | `RemoteCameraProtocolTests.swift` | `SCAM v1` / `SCMC v1` / `EVT_HAPTIC` 编解码与分包解析 | ✅ 自动运行 |
-| `NativeMultiWindowVirtualAppTests.swift` | 多窗口视口/DPI、三代伴生兼容、锁屏解锁非拖拽策略、共享音频、Android 17+ 桌面顾问 | ⚠️ 需本地补跑 |
+| `NativeMultiWindowVirtualAppTests.swift` | 多窗口视口/DPI、唯一伴生契约与远程相机/权限控制、锁屏解锁非拖拽策略、共享音频、Android 17+ 桌面顾问 | ⚠️ 需本地补跑 |
 | `MultiIPEndpointResolutionTests.swift` | 多 IP 合并、同 IP 端口折叠与并发探活优选 | ⚠️ 需本地补跑 |
 | `ADBWirelessPairingAndDiscoveryTests.swift` | AOSP 扫码配对、6 位码配对与 mDNS 发现 | ⚠️ 需本地补跑 |
 | `DeviceIdentityTests.swift` | 厂商 Logo 识别、营销机型名解析 | ⚠️ 需本地补跑 |
@@ -139,4 +139,4 @@ xcodebuild test \
 
 ### 7.2 SideStore 无签名 IPA 打包与发布策略
 - `.github/workflows/build-ios-ipa.yml` 构建无签名 Release `.app` 后，会移除 `Payload/Scrcpy Remote.app/PlugIns`（剥离 `ScrcpyLiveActivityWidgetExtension.appex` 以避免占用免费 Apple ID 的 3 App ID 限额）、`_CodeSignature` 和 `embedded.mobileprovision`，打包输出 `Scrcpy-Remote-Cam-SideStore.ipa`。
-- 发布同步规则：`main` 分支成功构建后仅更新滚动预发布 tag `v4.6.0-remotecam-preview`，**绝不覆盖正式版本 tag（如 `v4.8.0`）**。
+- 发布策略：`main` 分支 CI 仅上传 `Scrcpy-Remote-Cam-SideStore.ipa` Actions Artifact，不再自动同步或复活旧滚动预发布 Release；正式版本由维护者按需发布带版本号的官方 Release（如 `v4.9.0`）。

@@ -21,6 +21,9 @@ public struct MultiWindowAndLauncherSettingsView: View {
     @State private var isCheckingEcosystem: Bool = false
     @State private var isStartingCompanion: Bool = false
     @State private var isGrantingNotification: Bool = false
+    @State private var isGrantingPostNotifications: Bool = false
+    @State private var isGrantingBatteryWhitelist: Bool = false
+    @State private var isTogglingRemoteCam: Bool = false
     @State private var isUninstallingLegacy: Bool = false
     @State private var ecosystemActionNote: String? = nil
     @State private var ecosystemActionDetail: String? = nil
@@ -31,7 +34,13 @@ public struct MultiWindowAndLauncherSettingsView: View {
     @State private var showDesktopModeGuide: Bool = false
 
     private var isEcosystemBusy: Bool {
-        isCheckingEcosystem || isStartingCompanion || isGrantingNotification || isUninstallingLegacy
+        isCheckingEcosystem
+            || isStartingCompanion
+            || isGrantingNotification
+            || isGrantingPostNotifications
+            || isGrantingBatteryWhitelist
+            || isTogglingRemoteCam
+            || isUninstallingLegacy
     }
 
     private var savedADBSessions: [ScrcpySessionModel] {
@@ -305,10 +314,10 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 }
             }
 
-            // MARK: - Unified Android Companion & Remote Cam (Scrcpy Link Companion v1.2.0+)
+            // MARK: - Unified Android Companion & Remote Cam (Scrcpy Link Companion v1.2.1+)
             Section(
                 header: Text(NSLocalizedString("Scrcpy Link Companion (Android)", comment: "Unified Scrcpy Link Companion section header")),
-                footer: Text(NSLocalizedString("Install Scrcpy Link Companion v1.2.0+ (scrcpy-link-companion-release.apk) on Android for root-free Companion features (app icons, clones, telemetry, notifications) plus optional Root virtual camera & haptics.", comment: "Unified Scrcpy Link Companion section footer"))
+                footer: Text(NSLocalizedString("Install Scrcpy Link Companion v1.2.1+ (scrcpy-link-companion-release.apk) on Android for root-free Companion sync, remote permission setup, and one-tap Remote Camera & Haptics control.", comment: "Unified Scrcpy Link Companion section footer"))
             ) {
                 let adbSessions = savedADBSessions
                 if adbSessions.isEmpty {
@@ -480,7 +489,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
             }
         } message: {
             Text(String(
-                format: NSLocalizedString("Scrcpy Link Companion v1.2.0+ already includes both Companion and Remote Camera features. Removing legacy package(s) (%@) prevents scrcpy_companion socket and TCP 19527 port conflicts.", comment: "Uninstall legacy companion packages message"),
+                format: NSLocalizedString("Scrcpy Link Companion v1.2.1+ already includes both Companion and Remote Camera features. Removing legacy package(s) (%@) prevents scrcpy_companion socket and TCP 19527 port conflicts.", comment: "Uninstall legacy companion packages message"),
                 pendingUninstallPackages.joined(separator: ", ")
             ))
         }
@@ -666,12 +675,12 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 statusText: companionServiceStatusText(for: report),
                 statusColor: report.companionService.isRunning
                     ? .green
-                    : (report.preferredLaunchTarget != .none ? .orange : .secondary)
+                    : (report.canLaunchCompanion ? .orange : .secondary)
             ) {
-                if !report.companionService.isRunning && report.preferredLaunchTarget != .none {
+                if !report.companionService.isRunning && report.canLaunchCompanion {
                     Button {
                         ScrcpyHaptics.mediumImpact()
-                        startUnifiedOrCompatCompanion(for: target, report: report)
+                        startUnifiedCompanion(for: target)
                     } label: {
                         HStack(spacing: 4) {
                             if isStartingCompanion {
@@ -695,19 +704,55 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 }
             }
 
-            // Row 3: Capability — Notification Access
+            // Row 3: Capability — Notification Permission (Android 13+ POST_NOTIFICATIONS)
+            capabilityStatusRow(
+                title: NSLocalizedString("Notification Permission", comment: "Capability row: post notifications"),
+                subtitle: NSLocalizedString("Android 13+ · Foreground service & alerts", comment: "Capability subtitle: post notifications"),
+                statusText: postNotificationsStatusText(for: report),
+                statusColor: report.postNotificationsGranted
+                    ? .green
+                    : (report.app.isInstalled ? .orange : .secondary)
+            ) {
+                if !report.postNotificationsGranted && report.app.isInstalled {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        grantPostNotifications(for: target)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isGrantingPostNotifications {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(NSLocalizedString("Granting...", comment: "Granting notification permission state"))
+                                    .font(.caption2.weight(.semibold))
+                            } else {
+                                Text(NSLocalizedString("Grant", comment: "Grant notification access button"))
+                                    .font(.caption2.weight(.semibold))
+                            }
+                        }
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isEcosystemBusy)
+                }
+            }
+
+            // Row 4: Capability — Notification Access (NotificationListener)
             capabilityStatusRow(
                 title: NSLocalizedString("Notification Sync", comment: "Capability row: notification sync"),
                 subtitle: NSLocalizedString("NotificationListener · Live alerts & media", comment: "Capability subtitle: notification sync"),
                 statusText: notificationAccessStatusText(for: report),
                 statusColor: report.notificationAccessGranted
                     ? .green
-                    : (report.preferredLaunchTarget != .none ? .orange : .secondary)
+                    : (report.app.isInstalled ? .orange : .secondary)
             ) {
-                if !report.notificationAccessGranted && report.preferredLaunchTarget != .none {
+                if !report.notificationAccessGranted && report.app.isInstalled {
                     Button {
                         ScrcpyHaptics.lightImpact()
-                        grantNotificationAccess(for: target, preferredTarget: report.preferredLaunchTarget)
+                        grantNotificationAccess(for: target)
                     } label: {
                         HStack(spacing: 4) {
                             if isGrantingNotification {
@@ -731,24 +776,93 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 }
             }
 
-            // Row 4: Capability — Remote Camera & Haptics (TCP 19527)
+            // Row 5: Capability — Battery Optimization Whitelist
             capabilityStatusRow(
-                title: NSLocalizedString("Remote Camera & Haptics", comment: "Capability row: remote cam and haptics"),
-                subtitle: String(format: NSLocalizedString("TCP %d · SCAM / SCMC", comment: "Capability subtitle: remote cam port"), report.remoteCamService.port),
-                statusText: remoteCamStatusText(for: report),
-                statusColor: report.remoteCamService.isPortReachable
+                title: NSLocalizedString("Battery Optimization", comment: "Capability row: battery optimization whitelist"),
+                subtitle: NSLocalizedString("Doze whitelist & background keep-alive", comment: "Capability subtitle: battery optimization"),
+                statusText: batteryOptimizationStatusText(for: report),
+                statusColor: report.batteryOptimizationIgnored
                     ? .green
-                    : (report.hasRemoteCamCapableApp ? .orange : .secondary)
+                    : (report.app.isInstalled ? .orange : .secondary)
             ) {
-                EmptyView()
+                if !report.batteryOptimizationIgnored && report.app.isInstalled {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        grantBatteryOptimizationWhitelist(for: target)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isGrantingBatteryWhitelist {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(NSLocalizedString("Exempting...", comment: "Battery whitelist applying state"))
+                                    .font(.caption2.weight(.semibold))
+                            } else {
+                                Text(NSLocalizedString("Exempt", comment: "Exempt battery optimization button"))
+                                    .font(.caption2.weight(.semibold))
+                            }
+                        }
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isEcosystemBusy)
+                }
             }
 
-            // Row 5: Action Feedback Banner (always visible & unmistakable on both success and failure)
+            // Row 6: Capability — Remote Camera & Haptics (TCP 19527) with one-tap Start / Stop
+            capabilityStatusRow(
+                title: NSLocalizedString("Remote Camera & Haptics", comment: "Capability row: remote cam and haptics"),
+                subtitle: remoteCamSubtitleText(for: report),
+                statusText: remoteCamStatusText(for: report),
+                statusColor: report.remoteCamService.isActive
+                    ? .green
+                    : (report.app.isInstalled ? .orange : .secondary)
+            ) {
+                if report.canControlRemoteCam {
+                    let isActive = report.remoteCamService.isActive
+                    Button {
+                        ScrcpyHaptics.mediumImpact()
+                        toggleRemoteCamera(start: !isActive, for: target)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isTogglingRemoteCam {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(
+                                    isActive
+                                        ? NSLocalizedString("Stopping...", comment: "Remote camera stopping button state")
+                                        : NSLocalizedString("Starting...", comment: "Companion starting button state")
+                                )
+                                .font(.caption2.weight(.semibold))
+                            } else {
+                                Text(
+                                    isActive
+                                        ? NSLocalizedString("Stop", comment: "Stop remote camera service button")
+                                        : NSLocalizedString("Start", comment: "Start companion service button")
+                                )
+                                .font(.caption2.weight(.semibold))
+                            }
+                        }
+                        .foregroundColor(isActive ? .red : .accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background((isActive ? Color.red : Color.accentColor).opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isEcosystemBusy)
+                }
+            }
+
+            // Row 7: Action Feedback Banner (always visible & unmistakable on both success and failure)
             if let note = ecosystemActionNote, !note.isEmpty {
                 ecosystemFeedbackBanner(note: note, detail: ecosystemActionDetail, isError: ecosystemActionIsError)
             }
 
-            // Row 6: Optional Legacy Package Residue Banner (`com.fengkaobanli.scrcpycam` and/or `com.scrcpy.remote.companion`)
+            // Row 8: Optional Legacy Package Residue Banner (`com.fengkaobanli.scrcpycam` and/or `com.scrcpy.remote.companion`)
             if report.hasLegacyResidue {
                 let residuePackageNames = report.legacyResiduePackages.map(\.packageName)
                 HStack(alignment: .center, spacing: 8) {
@@ -795,7 +909,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 .background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         } else {
-            Text(NSLocalizedString("Tap Refresh to check Scrcpy Link Companion v1.2.0+ version, Companion v3, Notification Access, and TCP 19527 status.", comment: "Prompt before first unified status check"))
+            Text(NSLocalizedString("Tap Refresh to check Scrcpy Link Companion v1.2.1+ version, permissions, battery whitelist, and TCP 19527 Remote Camera status.", comment: "Prompt before first unified status check"))
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -838,15 +952,8 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 let ver = report.app.versionName.isEmpty ? AndroidCompanionProtocol.unifiedExpectedVersionName : report.app.versionName
                 return ("v\(ver) (\(report.app.versionCode)) · \(NSLocalizedString("Unified", comment: "Unified companion+cam badge"))", .green)
             case .unifiedNeedsUpgrade:
-                let ver = !report.app.versionName.isEmpty
-                    ? report.app.versionName
-                    : (report.legacyCamApp.versionName.isEmpty ? "1.0.0" : report.legacyCamApp.versionName)
+                let ver = report.app.versionName.isEmpty ? "1.2.0" : report.app.versionName
                 return ("v\(ver) · \(NSLocalizedString("Upgrade Required", comment: "Companion needs upgrade badge"))", .orange)
-            case .legacyCamCompatibilityMode:
-                let ver = report.legacyCamApp.versionName.isEmpty ? AndroidCompanionProtocol.legacyCamExpectedVersionName : report.legacyCamApp.versionName
-                return ("v\(ver) · \(NSLocalizedString("Legacy Compat", comment: "Legacy compatibility badge"))", .orange)
-            case .legacyCompatibilityMode:
-                return (NSLocalizedString("Legacy Compat", comment: "Legacy standalone companion compatibility badge"), .orange)
             case .notInstalled:
                 return (NSLocalizedString("Not Installed", comment: "Not installed"), .red)
             }
@@ -865,48 +972,82 @@ public struct MultiWindowAndLauncherSettingsView: View {
         case .unifiedReady:
             return nil
         case .unifiedNeedsUpgrade:
-            return NSLocalizedString("Current Scrcpy Link Companion is outdated. Upgrade to v1.2.0+ (scrcpy-link-companion-release.apk) to enable the latest Companion service.", comment: "Unified upgrade required guidance")
-        case .legacyCamCompatibilityMode:
-            return NSLocalizedString("Running in compatibility mode with legacy Scrcpy Cam (com.fengkaobanli.scrcpycam). You can upgrade anytime to Scrcpy Link Companion (scrcpy-link-companion-release.apk).", comment: "Legacy Scrcpy Cam compatibility mode guidance")
-        case .legacyCompatibilityMode:
-            return NSLocalizedString("Running in compatibility mode with the deprecated standalone Companion. You can upgrade anytime to Scrcpy Link Companion (scrcpy-link-companion-release.apk).", comment: "Legacy standalone compatibility mode guidance")
+            return NSLocalizedString("Upgrade Scrcpy Link Companion to v1.2.1+ (scrcpy-link-companion-release.apk) on Android to unlock remote TCP 19527 start/stop and expanded status telemetry.", comment: "Unified upgrade to v1.2.1 guidance")
         case .notInstalled:
-            return NSLocalizedString("Install Scrcpy Link Companion v1.2.0+ (scrcpy-link-companion-release.apk) on your Android device to enable Companion & Remote Camera.", comment: "Install unified companion guidance")
+            return NSLocalizedString("Install Scrcpy Link Companion v1.2.1+ (scrcpy-link-companion-release.apk) on your Android device to enable Companion & Remote Camera.", comment: "Install unified companion guidance")
         }
     }
 
     private func companionServiceStatusText(for report: AndroidEcosystemStatusReport) -> String {
         if report.companionService.isRunning {
             let proto = report.companionService.protocolVersion > 0 ? "v\(report.companionService.protocolVersion)" : "v3"
-            if report.isUsingLegacyCompanionFallback {
-                return "\(NSLocalizedString("Running", comment: "Service running")) · \(proto) (\(NSLocalizedString("Compat", comment: "Short compatibility suffix")))"
-            }
             return "\(NSLocalizedString("Running", comment: "Service running")) · \(proto)"
         }
-        if report.preferredLaunchTarget != .none {
+        if report.canLaunchCompanion {
             return NSLocalizedString("Idle", comment: "Service idle")
         }
         return NSLocalizedString("Unavailable", comment: "Capability unavailable")
     }
 
+    private func postNotificationsStatusText(for report: AndroidEcosystemStatusReport) -> String {
+        if !report.app.isInstalled {
+            return NSLocalizedString("Unavailable", comment: "Capability unavailable")
+        }
+        return report.postNotificationsGranted
+            ? NSLocalizedString("Granted", comment: "Permission granted")
+            : NSLocalizedString("Not Granted", comment: "Permission not granted")
+    }
+
     private func notificationAccessStatusText(for report: AndroidEcosystemStatusReport) -> String {
-        if report.notificationAccessGranted {
-            return NSLocalizedString("Granted", comment: "Permission granted")
+        if !report.app.isInstalled {
+            return NSLocalizedString("Unavailable", comment: "Capability unavailable")
         }
-        if report.preferredLaunchTarget != .none {
-            return NSLocalizedString("Not Granted", comment: "Permission not granted")
+        return report.notificationAccessGranted
+            ? NSLocalizedString("Granted", comment: "Permission granted")
+            : NSLocalizedString("Not Granted", comment: "Permission not granted")
+    }
+
+    private func batteryOptimizationStatusText(for report: AndroidEcosystemStatusReport) -> String {
+        if !report.app.isInstalled {
+            return NSLocalizedString("Unavailable", comment: "Capability unavailable")
         }
-        return NSLocalizedString("Unavailable", comment: "Capability unavailable")
+        return report.batteryOptimizationIgnored
+            ? NSLocalizedString("Exempt", comment: "Battery optimization exempt status")
+            : NSLocalizedString("Restricted", comment: "Battery optimization restricted status")
+    }
+
+    private func remoteCamSubtitleText(for report: AndroidEcosystemStatusReport) -> String {
+        let engineText = AndroidCompanionBridge.localizedEngineLabel(report.remoteCamService.engine)
+        return String(
+            format: NSLocalizedString("TCP %d · %@", comment: "Capability subtitle: remote cam port and engine"),
+            report.remoteCamService.port,
+            engineText
+        )
     }
 
     private func remoteCamStatusText(for report: AndroidEcosystemStatusReport) -> String {
-        if report.remoteCamService.isPortReachable {
-            return NSLocalizedString("Port 19527 Active", comment: "Cam port active")
+        if !report.app.isInstalled {
+            return NSLocalizedString("Not Installed", comment: "Not installed")
         }
-        if report.hasRemoteCamCapableApp {
-            return NSLocalizedString("Standby", comment: "Remote cam standby")
+        if report.remoteCamService.isStreaming {
+            return String(
+                format: NSLocalizedString("Streaming · %d", comment: "Remote cam streaming status"),
+                report.remoteCamService.port
+            )
         }
-        return NSLocalizedString("Not Installed", comment: "Not installed")
+        if report.remoteCamService.isActive {
+            return String(
+                format: NSLocalizedString("Port %d Active", comment: "Cam port active dynamic"),
+                report.remoteCamService.port
+            )
+        }
+        if report.remoteCamService.isStarting {
+            return NSLocalizedString("Starting...", comment: "Companion starting button state")
+        }
+        if !report.canControlRemoteCam {
+            return NSLocalizedString("Needs v1.2.1+", comment: "Remote cam requires v1.2.1")
+        }
+        return NSLocalizedString("Standby", comment: "Remote cam standby")
     }
 
     @ViewBuilder
@@ -962,12 +1103,11 @@ public struct MultiWindowAndLauncherSettingsView: View {
         }
     }
 
-    private func startUnifiedOrCompatCompanion(for session: ScrcpySessionModel, report: AndroidEcosystemStatusReport) {
+    private func startUnifiedCompanion(for session: ScrcpySessionModel) {
         isStartingCompanion = true
         ecosystemActionNote = nil
         ecosystemActionDetail = nil
         ecosystemActionIsError = false
-        let allowLegacyFallback = !(report.isUnifiedApp || report.installState == .legacyCamCompatibilityMode)
         Task {
             let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
             let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
@@ -990,8 +1130,6 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 let startResult = AndroidCompanionBridge.shared.startCompanionWithDiagnostics(
                     serial: serial,
                     listenPort: listenPort,
-                    forceReinstall: false,
-                    allowLegacyAPKInstallFallback: allowLegacyFallback,
                     bypassCooldown: true,
                     collectExtendedDiagnostics: true
                 )
@@ -1014,10 +1152,7 @@ public struct MultiWindowAndLauncherSettingsView: View {
         }
     }
 
-    private func grantNotificationAccess(
-        for session: ScrcpySessionModel,
-        preferredTarget: AndroidCompanionProtocol.CompanionLaunchTarget
-    ) {
+    private func grantNotificationAccess(for session: ScrcpySessionModel) {
         isGrantingNotification = true
         ecosystemActionNote = nil
         ecosystemActionDetail = nil
@@ -1037,10 +1172,13 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     return
                 }
                 let listenPort = Int(adb.listenPort)
+                if resolved == nil {
+                    var rc: Int32 = -1
+                    _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
+                }
                 let ok = AndroidCompanionBridge.shared.grantNotificationListenerPermission(
                     serial: serial,
-                    listenPort: listenPort,
-                    preferredTarget: preferredTarget
+                    listenPort: listenPort
                 )
                 let updatedReport = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
                 DispatchQueue.main.async {
@@ -1052,6 +1190,134 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     } else {
                         ecosystemActionIsError = true
                         ecosystemActionNote = NSLocalizedString("Auto-grant failed. Please allow notification access in Android Settings.", comment: "Auto grant failed")
+                    }
+                }
+            }
+        }
+    }
+
+    private func grantPostNotifications(for session: ScrcpySessionModel) {
+        isGrantingPostNotifications = true
+        ecosystemActionNote = nil
+        ecosystemActionDetail = nil
+        ecosystemActionIsError = false
+        Task {
+            let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
+            let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
+            let host = resolved?.endpoint.host ?? DeviceEndpointAddress.normalizeHost(session.hostReal)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let adb = ADBClient.shared()
+                guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
+                    DispatchQueue.main.async {
+                        isGrantingPostNotifications = false
+                        ecosystemActionIsError = true
+                        ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
+                    }
+                    return
+                }
+                let listenPort = Int(adb.listenPort)
+                if resolved == nil {
+                    var rc: Int32 = -1
+                    _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
+                }
+                let res = AndroidCompanionBridge.shared.grantPostNotificationsPermission(
+                    serial: serial,
+                    listenPort: listenPort
+                )
+                let updatedReport = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
+                DispatchQueue.main.async {
+                    isGrantingPostNotifications = false
+                    ecosystemReport = updatedReport
+                    let ok = res.succeeded || updatedReport.postNotificationsGranted
+                    ecosystemActionIsError = !ok
+                    ecosystemActionNote = ok
+                        ? NSLocalizedString("Notification permission granted.", comment: "POST_NOTIFICATIONS grant success")
+                        : res.userMessage
+                    ecosystemActionDetail = ok || res.technicalDetail.isEmpty ? nil : res.technicalDetail
+                }
+            }
+        }
+    }
+
+    private func grantBatteryOptimizationWhitelist(for session: ScrcpySessionModel) {
+        isGrantingBatteryWhitelist = true
+        ecosystemActionNote = nil
+        ecosystemActionDetail = nil
+        ecosystemActionIsError = false
+        Task {
+            let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
+            let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
+            let host = resolved?.endpoint.host ?? DeviceEndpointAddress.normalizeHost(session.hostReal)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let adb = ADBClient.shared()
+                guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
+                    DispatchQueue.main.async {
+                        isGrantingBatteryWhitelist = false
+                        ecosystemActionIsError = true
+                        ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
+                    }
+                    return
+                }
+                let listenPort = Int(adb.listenPort)
+                if resolved == nil {
+                    var rc: Int32 = -1
+                    _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
+                }
+                let res = AndroidCompanionBridge.shared.grantBatteryOptimizationWhitelist(
+                    serial: serial,
+                    listenPort: listenPort
+                )
+                let updatedReport = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
+                DispatchQueue.main.async {
+                    isGrantingBatteryWhitelist = false
+                    ecosystemReport = updatedReport
+                    let ok = res.succeeded || updatedReport.batteryOptimizationIgnored
+                    ecosystemActionIsError = !ok
+                    ecosystemActionNote = ok
+                        ? NSLocalizedString("Battery optimization whitelist and background keep-alive granted.", comment: "Battery whitelist grant success")
+                        : res.userMessage
+                    ecosystemActionDetail = ok || res.technicalDetail.isEmpty ? nil : res.technicalDetail
+                }
+            }
+        }
+    }
+
+    private func toggleRemoteCamera(start: Bool, for session: ScrcpySessionModel) {
+        isTogglingRemoteCam = true
+        ecosystemActionNote = nil
+        ecosystemActionDetail = nil
+        ecosystemActionIsError = false
+        Task {
+            let resolved = await DeviceEndpointResolver.shared.resolveBestADBTarget(for: session)
+            let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
+            let host = resolved?.endpoint.host ?? DeviceEndpointAddress.normalizeHost(session.hostReal)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let adb = ADBClient.shared()
+                guard adb.ensureADBLaunched(), adb.listenPort > 0 else {
+                    DispatchQueue.main.async {
+                        isTogglingRemoteCam = false
+                        ecosystemActionIsError = true
+                        ecosystemActionNote = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
+                    }
+                    return
+                }
+                let listenPort = Int(adb.listenPort)
+                if resolved == nil {
+                    var rc: Int32 = -1
+                    _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
+                }
+                let res = start
+                    ? AndroidCompanionBridge.shared.startRemoteCamera(serial: serial, listenPort: listenPort)
+                    : AndroidCompanionBridge.shared.stopRemoteCamera(serial: serial, listenPort: listenPort)
+                let updatedReport = AndroidCompanionBridge.shared.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
+                DispatchQueue.main.async {
+                    isTogglingRemoteCam = false
+                    ecosystemReport = updatedReport
+                    ecosystemActionIsError = !res.succeeded
+                    ecosystemActionNote = res.userMessage
+                    ecosystemActionDetail = res.technicalDetail.isEmpty ? nil : res.technicalDetail
+                    if res.succeeded {
+                        AndroidCompanionHubRegistry.shared.forceReconnectMatching(serial: serial, host: host)
                     }
                 }
             }

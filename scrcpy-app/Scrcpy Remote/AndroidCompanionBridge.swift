@@ -3,182 +3,100 @@
 //  Scrcpy Remote
 //
 //  Manages unified Android companion & remote-camera ecosystem inspection, launch,
-//  notification-listener authorization, and lock-free `localabstract:scrcpy_companion`
-//  communication.
+//  permission auto-grant (`NotificationListener`, `POST_NOTIFICATIONS`, battery whitelist),
+//  controlled Remote Camera start/stop (`CMD {"op":"start_remote_cam"|"stop_remote_cam"|"remote_cam_status"}`),
+//  and lock-free `localabstract:scrcpy_companion` communication.
 //
-//  Unified Android contract (`Scrcpy Link Companion`, `com.fengkaobanli.scrcpylink` v1.2.0+ / versionCode >= 3):
+//  Single active Android contract (`Scrcpy Link Companion`, `com.fengkaobanli.scrcpylink`):
 //  - CompanionService:              com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService
 //  - CompanionNotificationListener: com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener
 //  - CompanionLaunchActivity:       com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity
 //  - Companion socket:              localabstract:scrcpy_companion (PROTOCOL_VERSION = 3)
-//  - Remote camera & haptics:       TCP 19527 (SCAM / SCMC)
+//  - Remote camera & haptics:       TCP 19527 (SCAM / SCMC), controlled in-process via `CMD` (v1.2.1+ / versionCode >= 4)
 //
-//  3-generation backward compatibility:
-//  1. Primary:    `com.fengkaobanli.scrcpylink` (v1.2.0+ / versionCode >= 3, Scrcpy Link Companion)
-//  2. Legacy Cam: `com.fengkaobanli.scrcpycam` (v1.1.0+ / versionCode >= 2, legacy unified Scrcpy Cam)
-//  3. Legacy App: `com.scrcpy.remote.companion` (deprecated standalone Companion APK)
-//  When the primary package is installed alongside one or both legacy packages, the UI highlights
-//  the potential `scrcpy_companion` / TCP 19527 conflict and offers confirmed one-tap cleanup.
+//  Legacy packages (`com.fengkaobanli.scrcpycam`, `com.scrcpy.remote.companion`) are no longer
+//  used as runtime fallback targets; iOS only detects them as residue and offers confirmed one-tap uninstall.
 //
 
 import Foundation
 import UIKit
 
 public enum AndroidCompanionProtocol {
-    // MARK: - Generation 1 (Primary): Scrcpy Link Companion (`com.fengkaobanli.scrcpylink` v1.2.0+)
+    // MARK: - Active Unified Package (`com.fengkaobanli.scrcpylink`)
     public static let unifiedPackageName = "com.fengkaobanli.scrcpylink"
     public static let camPackageName = unifiedPackageName
-    public static let unifiedExpectedVersionCode = 3
-    public static let unifiedExpectedVersionName = "1.2.0"
+    public static let packageName = unifiedPackageName
+
+    /// Minimum versionCode for Companion v3 basic features (`v1.2.0`).
+    public static let unifiedMinimumCompanionVersionCode = 3
+    /// Recommended versionCode with full remote camera CMD control & expanded permissions telemetry (`v1.2.1`).
+    public static let unifiedExpectedVersionCode = 4
+    public static let unifiedExpectedVersionName = "1.2.1"
+    public static let remoteCamControlMinVersionCode = 4
+    public static let remoteCamControlMinVersionName = "1.2.1"
+    public static let expectedVersionCode = unifiedExpectedVersionCode
+    public static let expectedVersionName = unifiedExpectedVersionName
+
     public static let unifiedServiceComponent = "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService"
     public static let unifiedStartAction = "com.fengkaobanli.scrcpylink.action.COMPANION_START"
     public static let unifiedStopAction = "com.fengkaobanli.scrcpylink.action.COMPANION_STOP"
     public static let unifiedNotificationListenerComponent = "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener"
     public static let unifiedLaunchActivityComponent = "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity"
 
-    // MARK: - Generation 2 (Compat Fallback): Legacy Unified Scrcpy Cam (`com.fengkaobanli.scrcpycam` v1.1.0+)
-    public static let legacyCamPackageName = "com.fengkaobanli.scrcpycam"
-    public static let legacyCamExpectedVersionCode = 2
-    public static let legacyCamExpectedVersionName = "1.1.0"
-    public static let legacyCamServiceComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService"
-    public static let legacyCamStartAction = "com.fengkaobanli.scrcpycam.action.COMPANION_START"
-    public static let legacyCamNotificationListenerComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
-    public static let legacyCamLaunchActivityComponent = "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity"
-
-    // MARK: - Generation 3 (Compat Fallback): Deprecated Standalone Companion (`com.scrcpy.remote.companion`)
-    public static let legacyPackageName = "com.scrcpy.remote.companion"
-    public static let legacyExpectedVersionCode = 3
-    public static let legacyExpectedVersionName = "1.2.0"
-    public static let legacyServiceComponent = "com.scrcpy.remote.companion/.CompanionService"
-    public static let legacyNotificationListenerComponent = "com.scrcpy.remote.companion/.CompanionNotificationListener"
-    public static let legacyLaunchActivityComponent = "com.scrcpy.remote.companion/.CompanionLaunchActivity"
-
-    // MARK: - Primary Aliases & Shared Wire Protocol
-    public static let packageName = unifiedPackageName
     public static let serviceComponent = unifiedServiceComponent
     public static let notificationListenerComponent = unifiedNotificationListenerComponent
     public static let trampolineActivity = unifiedLaunchActivityComponent
-    public static let expectedVersionCode = unifiedExpectedVersionCode
-    public static let expectedVersionName = unifiedExpectedVersionName
 
+    // MARK: - Legacy Residue Cleanup Identifiers Only (No Runtime Fallback)
+    public static let legacyCamPackageName = "com.fengkaobanli.scrcpycam"
+    public static let legacyPackageName = "com.scrcpy.remote.companion"
+    public static let legacyResiduePackageNames: [String] = [
+        legacyCamPackageName,
+        legacyPackageName
+    ]
+
+    // MARK: - Shared Wire Protocol
     public static let socketName = "scrcpy_companion"
     public static let expectedProtocolVersion = 3
     public static let camDefaultPort: Int = 19527
-    public static let bundledResourceName = "scrcpy-companion-apk"
-    public static let remoteTmpApkPath = "/data/local/tmp/scrcpy-companion.apk"
 
-    public enum CompanionLaunchTarget: Equatable {
-        /// Primary `com.fengkaobanli.scrcpylink` (v1.2.0+, versionCode >= 3)
-        case unified
-        /// Legacy unified `com.fengkaobanli.scrcpycam` (v1.1.0+, versionCode >= 2)
-        case legacyCam
-        /// Deprecated standalone `com.scrcpy.remote.companion`
-        case legacy
-        case none
+    // MARK: - Remote Camera CMD Ops (`v1.2.1`+)
+    public static let remoteCamStartOp = "start_remote_cam"
+    public static let remoteCamStopOp = "stop_remote_cam"
+    public static let remoteCamStatusOp = "remote_cam_status"
+
+    // MARK: - ADB Shell Command Builders
+
+    public static func buildStartForegroundServiceShellCommand() -> String {
+        "am start-foreground-service --user 0 -a \(unifiedStartAction) -n \(unifiedServiceComponent) 2>&1"
     }
 
-    /// Selects the active companion host package on the Android device in strict 3-generation priority:
-    /// 1. `com.fengkaobanli.scrcpylink` (versionCode >= 3)
-    /// 2. `com.fengkaobanli.scrcpycam` (versionCode >= 2)
-    /// 3. `com.scrcpy.remote.companion` (versionCode > 0)
-    public static func resolvePreferredTarget(
-        unifiedVersionCode: Int,
-        legacyCamVersionCode: Int = 0,
-        legacyVersionCode: Int
-    ) -> CompanionLaunchTarget {
-        if unifiedVersionCode >= unifiedExpectedVersionCode {
-            return .unified
-        }
-        if legacyCamVersionCode >= legacyCamExpectedVersionCode {
-            return .legacyCam
-        }
-        if legacyVersionCode > 0 {
-            return .legacy
-        }
-        return .none
+    public static func buildStartBackgroundServiceShellCommand() -> String {
+        "am startservice --user 0 -a \(unifiedStartAction) -n \(unifiedServiceComponent) 2>&1"
     }
 
-    public static func packageName(for target: CompanionLaunchTarget) -> String {
-        switch target {
-        case .unified, .none:
-            return unifiedPackageName
-        case .legacyCam:
-            return legacyCamPackageName
-        case .legacy:
-            return legacyPackageName
-        }
+    public static func buildStartServiceShellCommand() -> String {
+        "am start-foreground-service -n \(unifiedServiceComponent) 2>&1 || am startservice -n \(unifiedServiceComponent) 2>&1"
     }
 
-    public static func serviceComponent(for target: CompanionLaunchTarget) -> String {
-        switch target {
-        case .unified, .none:
-            return unifiedServiceComponent
-        case .legacyCam:
-            return legacyCamServiceComponent
-        case .legacy:
-            return legacyServiceComponent
-        }
+    public static func buildLaunchTrampolineShellCommand() -> String {
+        "am start --user 0 -f 0x10000000 -n \(unifiedLaunchActivityComponent) 2>&1"
     }
 
-    public static func launchActivityComponent(for target: CompanionLaunchTarget) -> String {
-        switch target {
-        case .unified, .none:
-            return unifiedLaunchActivityComponent
-        case .legacyCam:
-            return legacyCamLaunchActivityComponent
-        case .legacy:
-            return legacyLaunchActivityComponent
-        }
+    public static func buildAllowNotificationListenerShellCommand() -> String {
+        "cmd notification allow_listener \(unifiedNotificationListenerComponent) 2>&1"
     }
 
-    public static func notificationListenerComponent(for target: CompanionLaunchTarget) -> String {
-        switch target {
-        case .unified, .none:
-            return unifiedNotificationListenerComponent
-        case .legacyCam:
-            return legacyCamNotificationListenerComponent
-        case .legacy:
-            return legacyNotificationListenerComponent
-        }
+    public static func buildGrantPostNotificationsShellCommand() -> String {
+        "pm grant \(unifiedPackageName) android.permission.POST_NOTIFICATIONS 2>&1"
     }
 
-    public static func buildStartForegroundServiceShellCommand(for target: CompanionLaunchTarget) -> String {
-        let component = serviceComponent(for: target)
-        switch target {
-        case .unified, .none:
-            return "am start-foreground-service --user 0 -a \(unifiedStartAction) -n \(component) 2>&1"
-        case .legacyCam:
-            return "am start-foreground-service --user 0 -a \(legacyCamStartAction) -n \(component) 2>&1"
-        case .legacy:
-            return "am start-foreground-service --user 0 -n \(component) 2>&1"
-        }
+    public static func buildAddBatteryWhitelistShellCommand() -> String {
+        "dumpsys deviceidle whitelist +\(unifiedPackageName) 2>&1"
     }
 
-    public static func buildStartBackgroundServiceShellCommand(for target: CompanionLaunchTarget) -> String {
-        let component = serviceComponent(for: target)
-        switch target {
-        case .unified, .none:
-            return "am startservice --user 0 -a \(unifiedStartAction) -n \(component) 2>&1"
-        case .legacyCam:
-            return "am startservice --user 0 -a \(legacyCamStartAction) -n \(component) 2>&1"
-        case .legacy:
-            return "am startservice --user 0 -n \(component) 2>&1"
-        }
-    }
-
-    public static func buildStartServiceShellCommand(for target: CompanionLaunchTarget) -> String {
-        let component = serviceComponent(for: target)
-        return "am start-foreground-service -n \(component) 2>&1 || am startservice -n \(component) 2>&1"
-    }
-
-    public static func buildLaunchTrampolineShellCommand(for target: CompanionLaunchTarget) -> String {
-        let component = launchActivityComponent(for: target)
-        return "am start --user 0 -f 0x10000000 -n \(component) 2>&1"
-    }
-
-    public static func buildAllowNotificationListenerShellCommand(for target: CompanionLaunchTarget) -> String {
-        let component = notificationListenerComponent(for: target)
-        return "cmd notification allow_listener \(component) 2>&1"
+    public static func buildAllowRunAnyInBackgroundShellCommand() -> String {
+        "cmd appops set \(unifiedPackageName) RUN_ANY_IN_BACKGROUND allow 2>&1"
     }
 
     public static func buildUninstallPackageCommand(_ packageName: String) -> String {
@@ -189,13 +107,7 @@ public enum AndroidCompanionProtocol {
         "am force-stop \(packageName) 2>&1"
     }
 
-    public static func buildUninstallLegacyCompanionCommand() -> String {
-        buildUninstallPackageCommand(legacyPackageName)
-    }
-
-    public static func buildStopLegacyCompanionCommand() -> String {
-        buildStopPackageCommand(legacyPackageName)
-    }
+    // MARK: - Shell Error Detection & Parsers
 
     /// Detects shell/AMS failure outputs even when `am` exits with status code 0.
     public static func shellOutputIndicatesLaunchError(_ output: String) -> Bool {
@@ -211,9 +123,22 @@ public enum AndroidCompanionProtocol {
             || lower.contains("securityexception")
     }
 
+    /// Detects `pm grant` / `dumpsys` / `cmd appops` failures even if exit code is 0.
+    public static func shellOutputIndicatesPermissionGrantError(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        if lower.isEmpty { return false }
+        return lower.contains("error")
+            || lower.contains("exception")
+            || lower.contains("denied")
+            || lower.contains("not allowed")
+            || lower.contains("neither user")
+            || lower.contains("unknown permission")
+            || lower.contains("unknown package")
+            || lower.contains("operation not allowed")
+    }
+
     /// Converts raw `am` / `dumpsys` outputs into an actionable, user-readable message plus a compact technical detail string.
     public static func summarizeLaunchFailure(
-        target: CompanionLaunchTarget,
         shellOutputs: [String],
         hasLegacyResidue: Bool
     ) -> (userMessage: String, technicalDetail: String) {
@@ -246,7 +171,7 @@ public enum AndroidCompanionProtocol {
             || lower.contains("service not found") {
             return (
                 NSLocalizedString(
-                    "Companion service component was not found in Scrcpy Link Companion. Please reinstall Scrcpy Link Companion v1.2.0+ on Android.",
+                    "Companion service component was not found in Scrcpy Link Companion. Please reinstall Scrcpy Link Companion v1.2.1+ on Android.",
                     comment: "Companion component missing in APK"
                 ),
                 compactDetail
@@ -263,7 +188,7 @@ public enum AndroidCompanionProtocol {
             )
         }
 
-        if lower.contains("address already in use") || (target == .unified && hasLegacyResidue) {
+        if lower.contains("address already in use") || hasLegacyResidue {
             return (
                 NSLocalizedString(
                     "Scrcpy Link Companion did not respond on scrcpy_companion. Uninstall the legacy companion package(s) below or open Scrcpy Link Companion on your phone and tap Start.",
@@ -273,46 +198,21 @@ public enum AndroidCompanionProtocol {
             )
         }
 
-        let fallbackMsg: String
-        switch target {
-        case .unified, .legacyCam:
-            fallbackMsg = NSLocalizedString(
+        return (
+            NSLocalizedString(
                 "Scrcpy Link Companion did not respond after launch attempts. Open Scrcpy Link Companion on Android and tap Start Companion, or check Battery / Auto-Launch permissions.",
                 comment: "Unified companion start timeout"
-            )
-        case .legacy, .none:
-            fallbackMsg = NSLocalizedString(
-                "Companion service did not respond after launch attempts. Please check ADB connection and Android background permissions.",
-                comment: "Legacy companion start timeout"
-            )
-        }
-        return (fallbackMsg, compactDetail)
+            ),
+            compactDetail
+        )
     }
 
-    public struct NotificationListenerAccessStatus: Equatable {
-        public let unifiedGranted: Bool
-        public let legacyCamGranted: Bool
-        public let legacyGranted: Bool
-
-        public init(unifiedGranted: Bool, legacyCamGranted: Bool = false, legacyGranted: Bool) {
-            self.unifiedGranted = unifiedGranted
-            self.legacyCamGranted = legacyCamGranted
-            self.legacyGranted = legacyGranted
-        }
-    }
-
-    /// Parses `settings get secure enabled_notification_listeners` (colon-separated ComponentName list)
-    /// without false positives across `com.fengkaobanli.scrcpylink`, `com.fengkaobanli.scrcpycam`,
-    /// and `com.scrcpy.remote.companion`.
-    public static func parseNotificationListenerAccess(fromEnabledListenersOutput output: String) -> NotificationListenerAccessStatus {
+    /// Parses `settings get secure enabled_notification_listeners` strictly for `com.fengkaobanli.scrcpylink`.
+    public static func parseNotificationListenerAccess(fromEnabledListenersOutput output: String) -> Bool {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.lowercased() != "null" else {
-            return NotificationListenerAccessStatus(unifiedGranted: false, legacyCamGranted: false, legacyGranted: false)
+            return false
         }
-
-        var unifiedGranted = false
-        var legacyCamGranted = false
-        var legacyGranted = false
 
         for rawEntry in trimmed.components(separatedBy: ":") {
             let entry = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -322,20 +222,11 @@ public enum AndroidCompanionProtocol {
             let pkg = String(parts[0])
             let cls = String(parts[1])
             let normalizedClass = cls.hasPrefix(".") ? (pkg + cls) : cls
-
             if pkg == unifiedPackageName && normalizedClass == "com.scrcpy.remote.companion.CompanionNotificationListener" {
-                unifiedGranted = true
-            } else if pkg == legacyCamPackageName && normalizedClass == "com.scrcpy.remote.companion.CompanionNotificationListener" {
-                legacyCamGranted = true
-            } else if pkg == legacyPackageName && normalizedClass == "com.scrcpy.remote.companion.CompanionNotificationListener" {
-                legacyGranted = true
+                return true
             }
         }
-        return NotificationListenerAccessStatus(
-            unifiedGranted: unifiedGranted,
-            legacyCamGranted: legacyCamGranted,
-            legacyGranted: legacyGranted
-        )
+        return false
     }
 
     /// Builds a colon-separated `enabled_notification_listeners` value appending `component`
@@ -356,6 +247,46 @@ public enum AndroidCompanionProtocol {
         }
         return (existingEntries + [component]).joined(separator: ":")
     }
+
+    /// Parses Android 13+ `POST_NOTIFICATIONS` state from `dumpsys package com.fengkaobanli.scrcpylink`.
+    /// On Android 12 and below (`sdkInt > 0 && sdkInt < 33`), returns `true`.
+    public static func parsePostNotificationsGranted(
+        fromDumpsysPackageOutput output: String,
+        sdkInt: Int = 0
+    ) -> Bool {
+        if sdkInt > 0 && sdkInt < 33 {
+            return true
+        }
+        guard !output.isEmpty else { return false }
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.contains("android.permission.POST_NOTIFICATIONS") else { continue }
+            if line.contains("granted=true") {
+                return true
+            }
+            if line.contains("granted=false") {
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Parses `dumpsys deviceidle whitelist` output strictly for `com.fengkaobanli.scrcpylink`.
+    /// Typical line format: `user,com.fengkaobanli.scrcpylink,10321` or `system-exemption,com.fengkaobanli.scrcpylink,10321`.
+    public static func parseBatteryWhitelistGranted(fromDeviceIdleWhitelistOutput output: String) -> Bool {
+        guard !output.isEmpty else { return false }
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let fields = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if fields.contains(unifiedPackageName) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - Companion Socket Protocol Framing
 
     public static func buildListRequest(extraClones: [String] = []) -> String {
         if extraClones.isEmpty {
@@ -383,10 +314,21 @@ public enum AndroidCompanionProtocol {
         return parts.joined(separator: " ") + "\n"
     }
 
-    public struct PongInfo: Equatable {
+    /// Builds a `v1.2.1+` controlled Remote Camera command line (`CMD {"op":"..."}\n`).
+    public static func buildRemoteCamCommandLine(op: String) -> String {
+        "CMD {\"op\":\"\(op)\"}\n"
+    }
+
+    public struct PongInfo: Equatable, Sendable {
         public let protocolVersion: Int
         public let brand: String
         public let sdkInt: Int
+
+        public init(protocolVersion: Int, brand: String, sdkInt: Int) {
+            self.protocolVersion = protocolVersion
+            self.brand = brand
+            self.sdkInt = sdkInt
+        }
     }
 
     public static func parsePongLine(_ line: String) -> PongInfo? {
@@ -397,6 +339,148 @@ public enum AndroidCompanionProtocol {
             return nil
         }
         return PongInfo(protocolVersion: proto, brand: fields[2], sdkInt: sdk)
+    }
+
+    /// Structured response from `CMD {"op":"start_remote_cam"|"stop_remote_cam"|"remote_cam_status"}`.
+    public struct RemoteCameraCommandResponse: Equatable, Sendable {
+        public let ok: Bool
+        public let op: String
+        public let action: String
+        public let running: Bool
+        public let starting: Bool
+        public let port: Int
+        public let engine: String
+        public let streaming: Bool
+        public let clientConnected: Bool
+        public let hapticEnabled: Bool
+        public let lsposedActive: Bool
+        public let launchedVia: String
+        public let errorCode: String
+        public let error: String
+
+        public init(
+            ok: Bool,
+            op: String = "",
+            action: String = "",
+            running: Bool = false,
+            starting: Bool = false,
+            port: Int = AndroidCompanionProtocol.camDefaultPort,
+            engine: String = "",
+            streaming: Bool = false,
+            clientConnected: Bool = false,
+            hapticEnabled: Bool = false,
+            lsposedActive: Bool = false,
+            launchedVia: String = "",
+            errorCode: String = "",
+            error: String = ""
+        ) {
+            self.ok = ok
+            self.op = op
+            self.action = action
+            self.running = running
+            self.starting = starting
+            self.port = port
+            self.engine = engine
+            self.streaming = streaming
+            self.clientConnected = clientConnected
+            self.hapticEnabled = hapticEnabled
+            self.lsposedActive = lsposedActive
+            self.launchedVia = launchedVia
+            self.errorCode = errorCode
+            self.error = error
+        }
+    }
+
+    public static func parseRemoteCamCommandResponse(_ line: String) -> RemoteCameraCommandResponse? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"),
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        func boolVal(_ any: Any?) -> Bool {
+            if let b = any as? Bool { return b }
+            if let n = any as? NSNumber { return n.boolValue }
+            if let s = any as? String { return s == "true" || s == "1" }
+            return false
+        }
+
+        func intVal(_ any: Any?, defaultValue: Int) -> Int {
+            if let n = any as? NSNumber { return n.intValue }
+            if let s = any as? String, let v = Int(s) { return v }
+            return defaultValue
+        }
+
+        let portValue = intVal(obj["port"], defaultValue: camDefaultPort)
+        return RemoteCameraCommandResponse(
+            ok: boolVal(obj["ok"]),
+            op: (obj["op"] as? String) ?? "",
+            action: (obj["action"] as? String) ?? "",
+            running: boolVal(obj["running"]),
+            starting: boolVal(obj["starting"]),
+            port: portValue > 0 ? portValue : camDefaultPort,
+            engine: (obj["engine"] as? String) ?? "",
+            streaming: boolVal(obj["streaming"]),
+            clientConnected: boolVal(obj["client_connected"]),
+            hapticEnabled: boolVal(obj["haptic_enabled"]),
+            lsposedActive: boolVal(obj["lsposed_active"]),
+            launchedVia: (obj["launched_via"] as? String) ?? "",
+            errorCode: (obj["error_code"] as? String) ?? "",
+            error: (obj["error"] as? String) ?? ""
+        )
+    }
+
+    /// Maps Android `v1.2.1` Remote Camera `error_code` values into clear localized explanations.
+    public static func localizedRemoteCamErrorMessage(errorCode: String, fallbackError: String) -> String {
+        switch errorCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "fgs_start_blocked":
+            return NSLocalizedString(
+                "Android blocked background startup of the Remote Camera foreground service. Open Scrcpy Link Companion once on your phone or exempt it from battery optimization, then retry.",
+                comment: "Remote camera FGS blocked error"
+            )
+        case "root_unavailable":
+            return NSLocalizedString(
+                "Root permission is not granted for System ReCam. Grant Root to Scrcpy Link Companion in Magisk/KernelSU on Android, or switch to LSPosed mode.",
+                comment: "Remote camera root unavailable error"
+            )
+        case "lsposed_inactive":
+            return NSLocalizedString(
+                "LSPosed module is not active. Enable Scrcpy Link Companion in LSPosed Manager on Android (with target camera apps scoped) or switch to System ReCam.",
+                comment: "Remote camera LSPosed inactive error"
+            )
+        case "start_failed":
+            return NSLocalizedString(
+                "Failed to start the Remote Camera & Haptics service on Android. Open Scrcpy Link Companion on your phone to inspect Root/LSPosed logs.",
+                comment: "Remote camera start failed error"
+            )
+        case "stop_failed":
+            return NSLocalizedString(
+                "Failed to stop the Remote Camera & Haptics service on Android.",
+                comment: "Remote camera stop failed error"
+            )
+        case "invalid_context":
+            return NSLocalizedString(
+                "Companion service context is unavailable on Android. Restart Scrcpy Link Companion and try again.",
+                comment: "Remote camera invalid context error"
+            )
+        default:
+            let trimmedFallback = fallbackError.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedFallback.isEmpty {
+                let lower = trimmedFallback.lowercased()
+                if lower.contains("unknown action") || lower.contains("unknown op") {
+                    return NSLocalizedString(
+                        "Remote Camera start/stop requires Scrcpy Link Companion v1.2.1+ on Android. Please upgrade the Android companion APK.",
+                        comment: "Remote camera requires v1.2.1 upgrade"
+                    )
+                }
+                return trimmedFallback
+            }
+            return NSLocalizedString(
+                "Remote Camera control request failed. Check that Scrcpy Link Companion v1.2.1+ is installed and running on Android.",
+                comment: "Remote camera generic error"
+            )
+        }
     }
 
     public static func parsePackageVersionInfo(fromDumpsysOutput output: String) -> (versionCode: Int, versionName: String)? {
@@ -418,20 +502,16 @@ public enum AndroidCompanionProtocol {
 
 // MARK: - Unified Ecosystem Status Models
 
-public enum AndroidUnifiedInstallState: Equatable {
-    /// Primary `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`) v1.2.0+ (`versionCode >= 3`) installed.
+public enum AndroidUnifiedInstallState: Equatable, Sendable {
+    /// `com.fengkaobanli.scrcpylink` v1.2.1+ (`versionCode >= 4`) is installed with full remote control.
     case unifiedReady
-    /// Installed `com.fengkaobanli.scrcpylink` (`versionCode < 3`) or pre-unified `com.fengkaobanli.scrcpycam` (`versionCode < 2`) requires upgrade.
+    /// `com.fengkaobanli.scrcpylink` is installed with an older version (`versionCode < 4`), e.g. v1.2.0.
     case unifiedNeedsUpgrade
-    /// Primary package not installed; legacy unified `com.fengkaobanli.scrcpycam` (v1.1.0+, `versionCode >= 2`) is active in compatibility mode.
-    case legacyCamCompatibilityMode
-    /// Primary and legacy-cam packages not installed; deprecated standalone `com.scrcpy.remote.companion` is active.
-    case legacyCompatibilityMode
-    /// None of the three companion packages is installed.
+    /// `com.fengkaobanli.scrcpylink` is not installed.
     case notInstalled
 }
 
-public struct AndroidUnifiedAppStatus: Equatable {
+public struct AndroidUnifiedAppStatus: Equatable, Sendable {
     public let packageName: String
     public let isInstalled: Bool
     public let versionCode: Int
@@ -439,6 +519,17 @@ public struct AndroidUnifiedAppStatus: Equatable {
     public let expectedVersionCode: Int
     public let expectedVersionName: String
 
+    /// True when Companion v3 basic service is supported (`versionCode >= 3`, v1.2.0+).
+    public var supportsCompanion: Bool {
+        isInstalled && versionCode >= AndroidCompanionProtocol.unifiedMinimumCompanionVersionCode
+    }
+
+    /// True when Remote Camera CMD control (`start_remote_cam`/`stop_remote_cam`/`remote_cam_status`) is supported (`versionCode >= 4`, v1.2.1+).
+    public var supportsRemoteCamControl: Bool {
+        isInstalled && versionCode >= AndroidCompanionProtocol.remoteCamControlMinVersionCode
+    }
+
+    /// True when the latest full-feature version (`versionCode >= expectedVersionCode`) is installed.
     public var isUnifiedVersion: Bool {
         isInstalled && versionCode >= expectedVersionCode
     }
@@ -448,47 +539,87 @@ public struct AndroidUnifiedAppStatus: Equatable {
     }
 }
 
-public struct AndroidCompanionServiceStatus: Equatable {
+public struct AndroidCompanionServiceStatus: Equatable, Sendable {
     public let isRunning: Bool
     public let protocolVersion: Int
     public let deviceBrand: String
     public let deviceSdkInt: Int
-    public let unifiedNotificationAccessGranted: Bool
-    public let legacyCamNotificationAccessGranted: Bool
-    public let legacyNotificationAccessGranted: Bool
+    public let notificationAccessGranted: Bool
+    public let postNotificationsGranted: Bool
+    public let batteryOptimizationIgnored: Bool
 
     public init(
         isRunning: Bool,
         protocolVersion: Int,
         deviceBrand: String,
         deviceSdkInt: Int,
-        unifiedNotificationAccessGranted: Bool,
-        legacyCamNotificationAccessGranted: Bool = false,
-        legacyNotificationAccessGranted: Bool
+        notificationAccessGranted: Bool,
+        postNotificationsGranted: Bool = false,
+        batteryOptimizationIgnored: Bool = false
     ) {
         self.isRunning = isRunning
         self.protocolVersion = protocolVersion
         self.deviceBrand = deviceBrand
         self.deviceSdkInt = deviceSdkInt
-        self.unifiedNotificationAccessGranted = unifiedNotificationAccessGranted
-        self.legacyCamNotificationAccessGranted = legacyCamNotificationAccessGranted
-        self.legacyNotificationAccessGranted = legacyNotificationAccessGranted
+        self.notificationAccessGranted = notificationAccessGranted
+        self.postNotificationsGranted = postNotificationsGranted
+        self.batteryOptimizationIgnored = batteryOptimizationIgnored
     }
 }
 
-public struct AndroidRemoteCamServiceStatus: Equatable {
+public struct AndroidRemoteCamServiceStatus: Equatable, Sendable {
     public let port: Int
     public let isPortReachable: Bool
+    public let isServiceRunning: Bool
+    public let isStarting: Bool
+    public let engine: String
+    public let isStreaming: Bool
+    public let clientConnected: Bool
+    public let hapticEnabled: Bool
+    public let lsposedActive: Bool
+
+    public var isActive: Bool {
+        isServiceRunning || isPortReachable
+    }
+
+    public init(
+        port: Int = AndroidCompanionProtocol.camDefaultPort,
+        isPortReachable: Bool = false,
+        isServiceRunning: Bool = false,
+        isStarting: Bool = false,
+        engine: String = "",
+        isStreaming: Bool = false,
+        clientConnected: Bool = false,
+        hapticEnabled: Bool = false,
+        lsposedActive: Bool = false
+    ) {
+        self.port = port
+        self.isPortReachable = isPortReachable
+        self.isServiceRunning = isServiceRunning
+        self.isStarting = isStarting
+        self.engine = engine
+        self.isStreaming = isStreaming
+        self.clientConnected = clientConnected
+        self.hapticEnabled = hapticEnabled
+        self.lsposedActive = lsposedActive
+    }
 }
 
-public struct AndroidLegacyCompanionStatus: Equatable {
+public struct AndroidLegacyCompanionStatus: Equatable, Sendable {
     public let packageName: String
     public let isInstalled: Bool
     public let versionCode: Int
     public let versionName: String
+
+    public init(packageName: String, isInstalled: Bool, versionCode: Int, versionName: String) {
+        self.packageName = packageName
+        self.isInstalled = isInstalled
+        self.versionCode = versionCode
+        self.versionName = versionName
+    }
 }
 
-public struct AndroidEcosystemStatusReport: Equatable {
+public struct AndroidEcosystemStatusReport: Equatable, Sendable {
     public let checkedAt: Date
     public let serial: String
     public let app: AndroidUnifiedAppStatus
@@ -497,64 +628,50 @@ public struct AndroidEcosystemStatusReport: Equatable {
     public let legacyCamApp: AndroidLegacyCompanionStatus
     public let legacyCompanion: AndroidLegacyCompanionStatus
 
-    /// True when the primary `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`, `versionCode >= 3`) is installed.
+    /// True when `com.fengkaobanli.scrcpylink` v1.2.1+ (`versionCode >= 4`) is installed.
     public var isUnifiedApp: Bool {
         app.isUnifiedVersion
     }
 
-    /// True when an installed package lacks companion support and requires an upgrade.
+    /// True when `com.fengkaobanli.scrcpylink` is installed and supports Companion v3 (`versionCode >= 3`).
+    public var canLaunchCompanion: Bool {
+        app.supportsCompanion
+    }
+
+    /// True when `com.fengkaobanli.scrcpylink` is installed and supports remote camera CMD control (`versionCode >= 4`).
+    public var canControlRemoteCam: Bool {
+        app.supportsRemoteCamControl
+    }
+
+    /// True when `com.fengkaobanli.scrcpylink` is installed but older than `v1.2.1` (`versionCode < 4`).
     public var needsUnifiedUpgrade: Bool {
-        if app.needsUpgrade { return true }
-        return !app.isInstalled
-            && legacyCamApp.isInstalled
-            && legacyCamApp.versionCode < AndroidCompanionProtocol.legacyCamExpectedVersionCode
-            && !legacyCompanion.isInstalled
+        app.needsUpgrade
     }
 
-    /// True when primary v1.2.0+ is installed AND legacy unified `com.fengkaobanli.scrcpycam` still lingers.
+    /// True when legacy `com.fengkaobanli.scrcpycam` is still installed on the Android device.
     public var hasLegacyCamResidue: Bool {
-        app.isUnifiedVersion && legacyCamApp.isInstalled
+        legacyCamApp.isInstalled
     }
 
-    /// True when primary v1.2.0+ is installed AND deprecated standalone `com.scrcpy.remote.companion` still lingers.
+    /// True when deprecated standalone `com.scrcpy.remote.companion` is still installed on the Android device.
     public var hasLegacyStandaloneResidue: Bool {
-        app.isUnifiedVersion && legacyCompanion.isInstalled
+        legacyCompanion.isInstalled
     }
 
-    /// All legacy packages still installed alongside primary `com.fengkaobanli.scrcpylink` (may contain 0, 1, or 2 packages).
+    /// All legacy packages still installed on the Android device (shown for one-tap cleanup regardless of primary install state).
     public var legacyResiduePackages: [AndroidLegacyCompanionStatus] {
-        guard app.isUnifiedVersion else { return [] }
         var items: [AndroidLegacyCompanionStatus] = []
         if legacyCamApp.isInstalled { items.append(legacyCamApp) }
         if legacyCompanion.isInstalled { items.append(legacyCompanion) }
         return items
     }
 
-    /// True when primary v1.2.0+ is installed AND at least one older generation package still lingers.
     public var hasLegacyResidue: Bool {
         !legacyResiduePackages.isEmpty
     }
 
-    /// True when the device relies on a previous generation package (`scrcpycam` or standalone `companion`) for companion features.
-    public var isUsingLegacyCompanionFallback: Bool {
-        !app.isUnifiedVersion && (preferredLaunchTarget == .legacyCam || preferredLaunchTarget == .legacy)
-    }
-
-    /// True when either the primary app or legacy `com.fengkaobanli.scrcpycam` (which hosts TCP 19527) is installed.
-    public var hasRemoteCamCapableApp: Bool {
-        app.isInstalled || legacyCamApp.isInstalled
-    }
-
-    public var preferredLaunchTarget: AndroidCompanionProtocol.CompanionLaunchTarget {
-        AndroidCompanionProtocol.resolvePreferredTarget(
-            unifiedVersionCode: app.versionCode,
-            legacyCamVersionCode: legacyCamApp.versionCode,
-            legacyVersionCode: legacyCompanion.versionCode
-        )
-    }
-
     public var activePackageName: String {
-        AndroidCompanionProtocol.packageName(for: preferredLaunchTarget)
+        AndroidCompanionProtocol.unifiedPackageName
     }
 
     public var installState: AndroidUnifiedInstallState {
@@ -564,40 +681,33 @@ public struct AndroidEcosystemStatusReport: Equatable {
         if app.needsUpgrade {
             return .unifiedNeedsUpgrade
         }
-        if legacyCamApp.isInstalled && legacyCamApp.versionCode >= AndroidCompanionProtocol.legacyCamExpectedVersionCode {
-            return .legacyCamCompatibilityMode
-        }
-        if legacyCompanion.isInstalled {
-            return .legacyCompatibilityMode
-        }
-        if legacyCamApp.isInstalled {
-            return .unifiedNeedsUpgrade
-        }
         return .notInstalled
     }
 
-    /// Effective notification-listener grant state for the active companion host package.
     public var notificationAccessGranted: Bool {
-        switch preferredLaunchTarget {
-        case .unified:
-            return companionService.unifiedNotificationAccessGranted
-        case .legacyCam:
-            return companionService.legacyCamNotificationAccessGranted
-        case .legacy:
-            return companionService.legacyNotificationAccessGranted
-        case .none:
-            return false
-        }
+        app.isInstalled && companionService.notificationAccessGranted
     }
 
-    /// Pure factory for deterministic 3-generation status classification and unit testing.
+    public var postNotificationsGranted: Bool {
+        app.isInstalled && companionService.postNotificationsGranted
+    }
+
+    public var batteryOptimizationIgnored: Bool {
+        app.isInstalled && companionService.batteryOptimizationIgnored
+    }
+
+    /// Pure factory for deterministic status classification and unit testing.
     public static func build(
         serial: String,
         unifiedDumpsysOutput: String,
         legacyCamDumpsysOutput: String = "",
-        legacyDumpsysOutput: String,
+        legacyDumpsysOutput: String = "",
         enabledListenersOutput: String,
+        deviceIdleWhitelistOutput: String = "",
+        deviceSdkInt: Int = 0,
         pong: AndroidCompanionProtocol.PongInfo?,
+        telemetryPermissions: CompanionPermissionsState? = nil,
+        remoteCamCommandStatus: AndroidCompanionProtocol.RemoteCameraCommandResponse? = nil,
         camPort: Int = AndroidCompanionProtocol.camDefaultPort,
         camPortReachable: Bool,
         checkedAt: Date = Date()
@@ -605,7 +715,23 @@ public struct AndroidEcosystemStatusReport: Equatable {
         let unifiedInfo = AndroidCompanionProtocol.parsePackageVersionInfo(fromDumpsysOutput: unifiedDumpsysOutput)
         let legacyCamInfo = AndroidCompanionProtocol.parsePackageVersionInfo(fromDumpsysOutput: legacyCamDumpsysOutput)
         let legacyInfo = AndroidCompanionProtocol.parsePackageVersionInfo(fromDumpsysOutput: legacyDumpsysOutput)
-        let notifAccess = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: enabledListenersOutput)
+
+        let effectiveSdkInt = (pong?.sdkInt ?? 0) > 0 ? (pong?.sdkInt ?? 0) : deviceSdkInt
+        let notifListenerFromSettings = AndroidCompanionProtocol.parseNotificationListenerAccess(
+            fromEnabledListenersOutput: enabledListenersOutput
+        )
+        let notifListenerGranted = notifListenerFromSettings || (telemetryPermissions?.notificationListenerEnabled ?? false)
+
+        let postNotifFromDump = AndroidCompanionProtocol.parsePostNotificationsGranted(
+            fromDumpsysPackageOutput: unifiedDumpsysOutput,
+            sdkInt: effectiveSdkInt
+        )
+        let postNotifGranted = postNotifFromDump || (telemetryPermissions?.postNotificationsEnabled ?? false)
+
+        let batteryFromWhitelist = AndroidCompanionProtocol.parseBatteryWhitelistGranted(
+            fromDeviceIdleWhitelistOutput: deviceIdleWhitelistOutput
+        )
+        let batteryIgnored = batteryFromWhitelist || (telemetryPermissions?.ignoringBatteryOptimizations ?? false)
 
         let appStatus = AndroidUnifiedAppStatus(
             packageName: AndroidCompanionProtocol.unifiedPackageName,
@@ -615,19 +741,35 @@ public struct AndroidEcosystemStatusReport: Equatable {
             expectedVersionCode: AndroidCompanionProtocol.unifiedExpectedVersionCode,
             expectedVersionName: AndroidCompanionProtocol.unifiedExpectedVersionName
         )
+
         let companionSvc = AndroidCompanionServiceStatus(
             isRunning: pong != nil,
             protocolVersion: pong?.protocolVersion ?? 0,
             deviceBrand: pong?.brand ?? "",
-            deviceSdkInt: pong?.sdkInt ?? 0,
-            unifiedNotificationAccessGranted: notifAccess.unifiedGranted,
-            legacyCamNotificationAccessGranted: notifAccess.legacyCamGranted,
-            legacyNotificationAccessGranted: notifAccess.legacyGranted
+            deviceSdkInt: effectiveSdkInt,
+            notificationAccessGranted: notifListenerGranted,
+            postNotificationsGranted: postNotifGranted,
+            batteryOptimizationIgnored: batteryIgnored
         )
+
+        let resolvedPort: Int = {
+            if let p = remoteCamCommandStatus?.port, p > 0 { return p }
+            if let p = telemetryPermissions?.remoteCamPort, p > 0 { return p }
+            return camPort > 0 ? camPort : AndroidCompanionProtocol.camDefaultPort
+        }()
+
         let camSvc = AndroidRemoteCamServiceStatus(
-            port: camPort,
-            isPortReachable: camPortReachable
+            port: resolvedPort,
+            isPortReachable: camPortReachable,
+            isServiceRunning: (remoteCamCommandStatus?.running ?? false) || (telemetryPermissions?.remoteCamRunning ?? false),
+            isStarting: remoteCamCommandStatus?.starting ?? false,
+            engine: remoteCamCommandStatus?.engine ?? "",
+            isStreaming: remoteCamCommandStatus?.streaming ?? false,
+            clientConnected: remoteCamCommandStatus?.clientConnected ?? false,
+            hapticEnabled: remoteCamCommandStatus?.hapticEnabled ?? false,
+            lsposedActive: remoteCamCommandStatus?.lsposedActive ?? false
         )
+
         let legacyCamStatus = AndroidLegacyCompanionStatus(
             packageName: AndroidCompanionProtocol.legacyCamPackageName,
             isInstalled: legacyCamInfo != nil,
@@ -655,12 +797,11 @@ public struct AndroidEcosystemStatusReport: Equatable {
 public final class AndroidCompanionBridge {
     public static let shared = AndroidCompanionBridge()
 
-    private let lifecycleQueue = DispatchQueue(label: "com.scrcpy.remote.companion.lifecycle")
+    private let lifecycleQueue = DispatchQueue(label: "com.fengkaobanli.scrcpylink.companion.lifecycle")
     private let diagLock = NSLock()
     private var _lastStatusNote: String = ""
 
-    // Per-serial circuit breaker so unreachable/offline/unauthorized devices never spin
-    // blocking `ADBClient.executeADBCommand(["push", ...])` every few seconds.
+    // Per-serial circuit breaker so unreachable/offline/unauthorized devices never spin.
     private struct FailureBackoffState {
         var failureCount: Int
         var nextRetryAt: Date
@@ -736,16 +877,28 @@ public final class AndroidCompanionBridge {
         return (try? probe.switchTransport(serial: serial)) != nil
     }
 
-    public struct StartResult: Equatable {
+    public struct StartResult: Equatable, Sendable {
         public let pong: AndroidCompanionProtocol.PongInfo?
-        public let target: AndroidCompanionProtocol.CompanionLaunchTarget
         public let userMessage: String
         public let technicalDetail: String
 
         public var succeeded: Bool { pong != nil }
     }
 
-    public struct LegacyCleanupResult: Equatable {
+    public struct RemoteActionResult: Equatable, Sendable {
+        public let succeeded: Bool
+        public let userMessage: String
+        public let technicalDetail: String
+    }
+
+    public struct RemoteCameraActionResult: Equatable, Sendable {
+        public let succeeded: Bool
+        public let response: AndroidCompanionProtocol.RemoteCameraCommandResponse?
+        public let userMessage: String
+        public let technicalDetail: String
+    }
+
+    public struct LegacyCleanupResult: Equatable, Sendable {
         public let removedPackages: [String]
         public let failedPackages: [String]
         public let output: String
@@ -757,54 +910,41 @@ public final class AndroidCompanionBridge {
 
     private init() {}
 
-    /// Ensures the Android Companion service is actively listening on `localabstract:scrcpy_companion`.
-    ///
-    /// Priority order:
-    /// 1. Already running (`PING` responds with protocol >= 3).
-    /// 2. Primary `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`, `versionCode >= 3`) — launches its
-    ///    exported `CompanionService` (FGS -> startservice -> translucent trampoline Activity).
-    /// 3. Legacy unified `Scrcpy Cam` (`com.fengkaobanli.scrcpycam`, `versionCode >= 2`).
-    /// 4. Backward compatibility fallback: deprecated standalone `com.scrcpy.remote.companion` (or
-    ///    optionally deploys the bundled legacy APK when `allowLegacyAPKInstallFallback` is true).
+    /// Ensures `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`) is actively listening on
+    /// `localabstract:scrcpy_companion`. Legacy packages are never launched as fallback targets.
     public func ensureCompanionReady(
         serial: String,
         listenPort: Int,
-        forceReinstall: Bool = false,
-        allowLegacyAPKInstallFallback: Bool = true
+        forceReinstall: Bool = false
     ) -> AndroidCompanionProtocol.PongInfo? {
         startCompanionWithDiagnostics(
             serial: serial,
             listenPort: listenPort,
-            forceReinstall: forceReinstall,
-            allowLegacyAPKInstallFallback: allowLegacyAPKInstallFallback,
             bypassCooldown: forceReinstall,
             collectExtendedDiagnostics: false
         ).pong
     }
 
-    /// Runs the full companion launch pipeline and returns structured diagnostics so UI callers
-    /// can always show an actionable message instead of failing silently.
+    /// Runs the companion launch pipeline strictly for `com.fengkaobanli.scrcpylink` and returns
+    /// structured diagnostics so UI callers can always show an actionable message.
     public func startCompanionWithDiagnostics(
         serial: String,
         listenPort: Int,
-        forceReinstall: Bool = false,
-        allowLegacyAPKInstallFallback: Bool = true,
         bypassCooldown: Bool = true,
         collectExtendedDiagnostics: Bool = true
     ) -> StartResult {
-        if forceReinstall || bypassCooldown {
+        if bypassCooldown {
             resetFailureBackoff(for: serial)
         }
         return lifecycleQueue.sync {
             // 0. Circuit breaker: skip repeated automatic background loops until cooldown expires.
-            if !forceReinstall && !bypassCooldown, let backoff = remainingBackoff(for: serial) {
+            if !bypassCooldown, let backoff = remainingBackoff(for: serial) {
                 setStatusNote(backoff.lastError)
-                return StartResult(pong: nil, target: .none, userMessage: backoff.lastError, technicalDetail: "")
+                return StartResult(pong: nil, userMessage: backoff.lastError, technicalDetail: "")
             }
 
-            // 1. Fast path (~15ms): already running with matching or newer protocol version!
-            if !forceReinstall,
-               let pong = ping(serial: serial, listenPort: listenPort, timeoutSeconds: 0.8),
+            // 1. Fast path (~15ms): already running with matching or newer protocol version.
+            if let pong = ping(serial: serial, listenPort: listenPort, timeoutSeconds: 0.8),
                pong.protocolVersion >= AndroidCompanionProtocol.expectedProtocolVersion {
                 recordSuccess(for: serial)
                 let okMsg = String(
@@ -814,71 +954,38 @@ public final class AndroidCompanionBridge {
                     pong.sdkInt
                 )
                 setStatusNote(okMsg)
-                return StartResult(pong: pong, target: .unified, userMessage: okMsg, technicalDetail: "")
+                return StartResult(pong: pong, userMessage: okMsg, technicalDetail: "")
             }
 
-            // 1.5. Fast lock-free transport probe BEFORE touching `ADBClient.executeADBCommand` (`push`).
+            // 1.5. Fast lock-free transport probe BEFORE issuing ADB shell commands.
             guard isTransportOnline(serial: serial, listenPort: listenPort) else {
                 let offlineMsg = NSLocalizedString("ADB device is offline or unreachable. Reconnect ADB and try again.", comment: "Companion ADB offline error")
                 recordFailure(for: serial, error: offlineMsg)
-                return StartResult(pong: nil, target: .none, userMessage: offlineMsg, technicalDetail: "transport offline: \(serial)")
+                return StartResult(pong: nil, userMessage: offlineMsg, technicalDetail: "transport offline: \(serial)")
             }
 
-            // 2. Inspect 3-generation packages in priority order:
-            //    `com.fengkaobanli.scrcpylink` -> `com.fengkaobanli.scrcpycam` -> `com.scrcpy.remote.companion`.
+            // 2. Verify sole supported package `com.fengkaobanli.scrcpylink`.
             let unifiedVersion = queryInstalledVersionCode(
                 packageName: AndroidCompanionProtocol.unifiedPackageName,
                 serial: serial,
                 listenPort: listenPort
             )
-            let legacyCamVersion = queryInstalledVersionCode(
-                packageName: AndroidCompanionProtocol.legacyCamPackageName,
-                serial: serial,
-                listenPort: listenPort
-            )
-            let legacyVersion = queryInstalledVersionCode(
-                packageName: AndroidCompanionProtocol.legacyPackageName,
-                serial: serial,
-                listenPort: listenPort
-            )
-            var launchTarget = AndroidCompanionProtocol.resolvePreferredTarget(
-                unifiedVersionCode: unifiedVersion,
-                legacyCamVersionCode: legacyCamVersion,
-                legacyVersionCode: legacyVersion
-            )
-
-            // 2.5. Only fall back to bundled legacy APK if neither primary v1.2.0+ nor legacy unified v1.1.0+ is present.
-            if launchTarget != .unified && launchTarget != .legacyCam {
-                if allowLegacyAPKInstallFallback && (forceReinstall || legacyVersion < AndroidCompanionProtocol.legacyExpectedVersionCode) {
-                    if installBundledLegacyCompanionAPK(serial: serial, listenPort: listenPort) {
-                        launchTarget = .legacy
-                    } else if launchTarget == .none {
-                        let note = lastStatusNote
-                        recordFailure(for: serial, error: note)
-                        return StartResult(pong: nil, target: .none, userMessage: note, technicalDetail: note)
-                    }
-                } else if launchTarget == .none {
-                    let message = (unifiedVersion > 0 || legacyCamVersion > 0)
-                        ? NSLocalizedString("Current Scrcpy Link Companion is outdated. Upgrade to v1.2.0+ (scrcpy-link-companion-release.apk) to enable the latest Companion service.", comment: "Unified upgrade required guidance")
-                        : NSLocalizedString("Install Scrcpy Link Companion v1.2.0+ (scrcpy-link-companion-release.apk) on your Android device to enable Companion & Remote Camera.", comment: "Install unified companion guidance")
-                    recordFailure(for: serial, error: message)
-                    return StartResult(
-                        pong: nil,
-                        target: .none,
-                        userMessage: message,
-                        technicalDetail: "unifiedVersion=\(unifiedVersion), legacyCamVersion=\(legacyCamVersion), legacyVersion=\(legacyVersion)"
+            guard unifiedVersion >= AndroidCompanionProtocol.unifiedMinimumCompanionVersionCode else {
+                let message = unifiedVersion > 0
+                    ? NSLocalizedString(
+                        "Current Scrcpy Link Companion is outdated. Upgrade to v1.2.1+ (scrcpy-link-companion-release.apk) on Android.",
+                        comment: "Unified upgrade required guidance"
                     )
-                }
-            }
-
-            let hostLabel: String
-            switch launchTarget {
-            case .unified:
-                hostLabel = "Scrcpy Link Companion"
-            case .legacyCam:
-                hostLabel = "Scrcpy Cam (Compat)"
-            case .legacy, .none:
-                hostLabel = "Legacy Companion"
+                    : NSLocalizedString(
+                        "Install Scrcpy Link Companion v1.2.1+ (scrcpy-link-companion-release.apk) on your Android device to enable Companion & Remote Camera.",
+                        comment: "Install unified companion guidance"
+                    )
+                recordFailure(for: serial, error: message)
+                return StartResult(
+                    pong: nil,
+                    userMessage: message,
+                    technicalDetail: "com.fengkaobanli.scrcpylink versionCode=\(unifiedVersion)"
+                )
             }
 
             var shellOutputs: [String] = []
@@ -887,7 +994,7 @@ public final class AndroidCompanionBridge {
             let fgsOut = runShell(
                 serial: serial,
                 listenPort: listenPort,
-                command: AndroidCompanionProtocol.buildStartForegroundServiceShellCommand(for: launchTarget),
+                command: AndroidCompanionProtocol.buildStartForegroundServiceShellCommand(),
                 timeoutSeconds: 3.5
             )
             if !fgsOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -896,9 +1003,9 @@ public final class AndroidCompanionBridge {
             if !AndroidCompanionProtocol.shellOutputIndicatesLaunchError(fgsOut) {
                 if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 6, delayMs: 120, pingTimeoutSeconds: 0.6) {
                     recordSuccess(for: serial)
-                    let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
+                    let okMsg = "Scrcpy Link Companion v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
                     setStatusNote(okMsg)
-                    return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
+                    return StartResult(pong: pong, userMessage: okMsg, technicalDetail: "")
                 }
             }
 
@@ -906,7 +1013,7 @@ public final class AndroidCompanionBridge {
             let bgOut = runShell(
                 serial: serial,
                 listenPort: listenPort,
-                command: AndroidCompanionProtocol.buildStartBackgroundServiceShellCommand(for: launchTarget),
+                command: AndroidCompanionProtocol.buildStartBackgroundServiceShellCommand(),
                 timeoutSeconds: 3.5
             )
             if !bgOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -915,9 +1022,9 @@ public final class AndroidCompanionBridge {
             if !AndroidCompanionProtocol.shellOutputIndicatesLaunchError(bgOut) {
                 if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 5, delayMs: 120, pingTimeoutSeconds: 0.6) {
                     recordSuccess(for: serial)
-                    let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
+                    let okMsg = "Scrcpy Link Companion v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
                     setStatusNote(okMsg)
-                    return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
+                    return StartResult(pong: pong, userMessage: okMsg, technicalDetail: "")
                 }
             }
 
@@ -925,7 +1032,7 @@ public final class AndroidCompanionBridge {
             let actOut = runShell(
                 serial: serial,
                 listenPort: listenPort,
-                command: AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: launchTarget),
+                command: AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(),
                 timeoutSeconds: 3.5
             )
             if !actOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -933,18 +1040,18 @@ public final class AndroidCompanionBridge {
             }
             if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 8, delayMs: 140, pingTimeoutSeconds: 0.6) {
                 recordSuccess(for: serial)
-                let okMsg = "\(hostLabel) v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
+                let okMsg = "Scrcpy Link Companion v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))"
                 setStatusNote(okMsg)
-                return StartResult(pong: pong, target: launchTarget, userMessage: okMsg, technicalDetail: "")
+                return StartResult(pong: pong, userMessage: okMsg, technicalDetail: "")
             }
 
             // 3D. Optional read-only diagnostics when triggered explicitly by user tapping Start
+            var hasResidue = false
             if collectExtendedDiagnostics {
-                let targetPkg = AndroidCompanionProtocol.packageName(for: launchTarget)
                 let svcDump = runShell(
                     serial: serial,
                     listenPort: listenPort,
-                    command: "dumpsys activity services \(targetPkg) 2>/dev/null | grep -iE 'CompanionService|isForeground|app=ProcessRecord' | head -n 3",
+                    command: "dumpsys activity services \(AndroidCompanionProtocol.unifiedPackageName) 2>/dev/null | grep -iE 'CompanionService|isForeground|app=ProcessRecord' | head -n 3",
                     timeoutSeconds: 2.5
                 ).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !svcDump.isEmpty {
@@ -959,17 +1066,21 @@ public final class AndroidCompanionBridge {
                 if !unixSock.isEmpty {
                     shellOutputs.append("unix: listening")
                 }
+                for residuePkg in AndroidCompanionProtocol.legacyResiduePackageNames {
+                    if queryInstalledVersionCode(packageName: residuePkg, serial: serial, listenPort: listenPort) > 0 {
+                        hasResidue = true
+                        break
+                    }
+                }
             }
 
             let summary = AndroidCompanionProtocol.summarizeLaunchFailure(
-                target: launchTarget,
                 shellOutputs: shellOutputs,
-                hasLegacyResidue: (launchTarget == .unified && (legacyCamVersion > 0 || legacyVersion > 0))
+                hasLegacyResidue: hasResidue
             )
             recordFailure(for: serial, error: summary.userMessage)
             return StartResult(
                 pong: nil,
-                target: launchTarget,
                 userMessage: summary.userMessage,
                 technicalDetail: summary.technicalDetail
             )
@@ -1097,6 +1208,248 @@ public final class AndroidCompanionBridge {
         return count
     }
 
+    // MARK: - Controlled Remote Camera CMD Operations (`v1.2.1`+)
+
+    /// Sends a single JSON `CMD` line over `localabstract:scrcpy_companion` and reads the single-line JSON reply.
+    private func sendRemoteCameraCommand(
+        op: String,
+        serial: String,
+        listenPort: Int,
+        timeoutSeconds: Double
+    ) -> AndroidCompanionProtocol.RemoteCameraCommandResponse? {
+        guard let sock = openCompanionSocket(serial: serial, listenPort: listenPort, timeoutSeconds: timeoutSeconds) else {
+            return nil
+        }
+        defer { sock.close() }
+        do {
+            let cmdLine = AndroidCompanionProtocol.buildRemoteCamCommandLine(op: op)
+            try sock.writeAll(Data(cmdLine.utf8))
+            var collected = Data()
+            while let chunk = sock.readChunk(maxBytes: 2048) {
+                collected.append(chunk)
+                if collected.contains(0x0A) || collected.count > 8192 { break }
+            }
+            let text = String(decoding: collected, as: UTF8.self)
+            let firstLine = text.components(separatedBy: .newlines).first ?? text
+            return AndroidCompanionProtocol.parseRemoteCamCommandResponse(firstLine)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Pure in-memory read-only status query (`CMD {"op":"remote_cam_status"}\n`). Never invokes `su` on Android.
+    public func queryRemoteCameraStatus(
+        serial: String,
+        listenPort: Int,
+        timeoutSeconds: Double = 2.0
+    ) -> AndroidCompanionProtocol.RemoteCameraCommandResponse? {
+        sendRemoteCameraCommand(
+            op: AndroidCompanionProtocol.remoteCamStatusOp,
+            serial: serial,
+            listenPort: listenPort,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    /// Starts TCP 19527 Remote Camera & Haptics service via `CompanionService` (`CMD {"op":"start_remote_cam"}\n`).
+    /// If CompanionService is not yet running, automatically starts it first.
+    public func startRemoteCamera(serial: String, listenPort: Int) -> RemoteCameraActionResult {
+        guard isTransportOnline(serial: serial, listenPort: listenPort) else {
+            return RemoteCameraActionResult(
+                succeeded: false,
+                response: nil,
+                userMessage: NSLocalizedString("ADB device is offline or unreachable. Reconnect ADB and try again.", comment: "Companion ADB offline error"),
+                technicalDetail: "transport offline: \(serial)"
+            )
+        }
+
+        let installedVersion = queryInstalledVersionCode(
+            packageName: AndroidCompanionProtocol.unifiedPackageName,
+            serial: serial,
+            listenPort: listenPort
+        )
+        guard installedVersion >= AndroidCompanionProtocol.remoteCamControlMinVersionCode else {
+            let msg = installedVersion > 0
+                ? NSLocalizedString(
+                    "Remote Camera start/stop requires Scrcpy Link Companion v1.2.1+ on Android. Please upgrade the Android companion APK.",
+                    comment: "Remote camera requires v1.2.1 upgrade"
+                )
+                : NSLocalizedString(
+                    "Install Scrcpy Link Companion v1.2.1+ (scrcpy-link-companion-release.apk) on your Android device to enable Companion & Remote Camera.",
+                    comment: "Install unified companion guidance"
+                )
+            return RemoteCameraActionResult(
+                succeeded: false,
+                response: nil,
+                userMessage: msg,
+                technicalDetail: "com.fengkaobanli.scrcpylink versionCode=\(installedVersion)"
+            )
+        }
+
+        if ping(serial: serial, listenPort: listenPort, timeoutSeconds: 0.8) == nil {
+            let startComp = startCompanionWithDiagnostics(
+                serial: serial,
+                listenPort: listenPort,
+                bypassCooldown: true,
+                collectExtendedDiagnostics: true
+            )
+            guard startComp.succeeded else {
+                return RemoteCameraActionResult(
+                    succeeded: false,
+                    response: nil,
+                    userMessage: startComp.userMessage,
+                    technicalDetail: startComp.technicalDetail
+                )
+            }
+        }
+
+        guard let initialResp = sendRemoteCameraCommand(
+            op: AndroidCompanionProtocol.remoteCamStartOp,
+            serial: serial,
+            listenPort: listenPort,
+            timeoutSeconds: 10.0
+        ) else {
+            return RemoteCameraActionResult(
+                succeeded: false,
+                response: nil,
+                userMessage: NSLocalizedString(
+                    "No response from Companion service when starting Remote Camera. Check the ADB connection and try again.",
+                    comment: "Remote camera start no response"
+                ),
+                technicalDetail: "start_remote_cam returned nil"
+            )
+        }
+
+        var finalResp = initialResp
+        if initialResp.ok && initialResp.starting && !initialResp.running {
+            for _ in 0..<6 {
+                usleep(300_000)
+                if let polled = queryRemoteCameraStatus(serial: serial, listenPort: listenPort, timeoutSeconds: 1.5) {
+                    finalResp = polled
+                    if polled.running || !polled.errorCode.isEmpty {
+                        break
+                    }
+                }
+            }
+        }
+
+        if finalResp.ok && (finalResp.running || finalResp.starting) {
+            let engineLabel = Self.localizedEngineLabel(finalResp.engine)
+            let msg = finalResp.running
+                ? String(
+                    format: NSLocalizedString("Remote Camera & Haptics started on TCP %d (%@).", comment: "Remote camera start success"),
+                    finalResp.port,
+                    engineLabel
+                )
+                : String(
+                    format: NSLocalizedString("Remote Camera & Haptics is starting on TCP %d (%@)...", comment: "Remote camera starting state"),
+                    finalResp.port,
+                    engineLabel
+                )
+            let detail = finalResp.launchedVia.isEmpty ? "" : "via=\(finalResp.launchedVia), engine=\(finalResp.engine)"
+            return RemoteCameraActionResult(
+                succeeded: true,
+                response: finalResp,
+                userMessage: msg,
+                technicalDetail: detail
+            )
+        }
+
+        let errMsg = AndroidCompanionProtocol.localizedRemoteCamErrorMessage(
+            errorCode: finalResp.errorCode,
+            fallbackError: finalResp.error
+        )
+        let detailParts = [
+            finalResp.errorCode.isEmpty ? nil : "code=\(finalResp.errorCode)",
+            finalResp.launchedVia.isEmpty ? nil : "via=\(finalResp.launchedVia)",
+            finalResp.error.isEmpty ? nil : finalResp.error
+        ].compactMap { $0 }
+        return RemoteCameraActionResult(
+            succeeded: false,
+            response: finalResp,
+            userMessage: errMsg,
+            technicalDetail: detailParts.joined(separator: " | ")
+        )
+    }
+
+    /// Stops TCP 19527 Remote Camera & Haptics service via `CompanionService` (`CMD {"op":"stop_remote_cam"}\n`).
+    public func stopRemoteCamera(serial: String, listenPort: Int) -> RemoteCameraActionResult {
+        guard isTransportOnline(serial: serial, listenPort: listenPort) else {
+            return RemoteCameraActionResult(
+                succeeded: false,
+                response: nil,
+                userMessage: NSLocalizedString("ADB device is offline or unreachable. Reconnect ADB and try again.", comment: "Companion ADB offline error"),
+                technicalDetail: "transport offline: \(serial)"
+            )
+        }
+
+        if ping(serial: serial, listenPort: listenPort, timeoutSeconds: 0.8) == nil {
+            let startComp = startCompanionWithDiagnostics(
+                serial: serial,
+                listenPort: listenPort,
+                bypassCooldown: true,
+                collectExtendedDiagnostics: false
+            )
+            guard startComp.succeeded else {
+                return RemoteCameraActionResult(
+                    succeeded: false,
+                    response: nil,
+                    userMessage: startComp.userMessage,
+                    technicalDetail: startComp.technicalDetail
+                )
+            }
+        }
+
+        guard let resp = sendRemoteCameraCommand(
+            op: AndroidCompanionProtocol.remoteCamStopOp,
+            serial: serial,
+            listenPort: listenPort,
+            timeoutSeconds: 8.0
+        ) else {
+            return RemoteCameraActionResult(
+                succeeded: false,
+                response: nil,
+                userMessage: NSLocalizedString(
+                    "No response from Companion service when stopping Remote Camera. Check the ADB connection and try again.",
+                    comment: "Remote camera stop no response"
+                ),
+                technicalDetail: "stop_remote_cam returned nil"
+            )
+        }
+
+        if resp.ok {
+            return RemoteCameraActionResult(
+                succeeded: true,
+                response: resp,
+                userMessage: NSLocalizedString("Remote Camera & Haptics service stopped.", comment: "Remote camera stop success"),
+                technicalDetail: ""
+            )
+        }
+
+        let errMsg = AndroidCompanionProtocol.localizedRemoteCamErrorMessage(
+            errorCode: resp.errorCode,
+            fallbackError: resp.error
+        )
+        let detail = [resp.errorCode, resp.error].filter { !$0.isEmpty }.joined(separator: " | ")
+        return RemoteCameraActionResult(
+            succeeded: false,
+            response: resp,
+            userMessage: errMsg,
+            technicalDetail: detail
+        )
+    }
+
+    public static func localizedEngineLabel(_ engine: String) -> String {
+        switch engine.lowercased() {
+        case "system_recam":
+            return "System ReCam"
+        case "lsposed":
+            return "LSPosed"
+        default:
+            return "SCAM / SCMC"
+        }
+    }
+
     // MARK: - Unified Ecosystem Status Inspection & Permissions
 
     public func queryInstalledVersionCode(
@@ -1120,6 +1473,11 @@ public final class AndroidCompanionBridge {
         let serial = resolved?.serial ?? DeviceEndpointAddress.formatSerial(host: session.hostReal, port: session.port)
         let host = resolved?.endpoint.host ?? DeviceEndpointAddress.normalizeHost(session.hostReal)
 
+        let liveTelemetryPerms: CompanionPermissionsState? = await MainActor.run {
+            let client = AndroidCompanionHubRegistry.shared.client(forSerial: serial)
+            return client.isConnected ? client.permissions : nil
+        }
+
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let adb = ADBClient.shared()
@@ -1132,35 +1490,44 @@ public final class AndroidCompanionBridge {
                     var rc: Int32 = -1
                     _ = adb.executeADBCommand(["connect", serial], returnCode: &rc)
                 }
-                let report = self.inspectEcosystemStatus(serial: serial, host: host, listenPort: listenPort)
+                let report = self.inspectEcosystemStatus(
+                    serial: serial,
+                    host: host,
+                    listenPort: listenPort,
+                    telemetryPermissions: liveTelemetryPerms
+                )
                 continuation.resume(returning: (report, nil))
             }
         }
     }
 
-    /// Lightweight read-only inspection across all 3 generations of Android Companion packages:
-    /// 1. Primary `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink` v1.2.0+)
-    /// 2. Legacy unified `Scrcpy Cam` (`com.fengkaobanli.scrcpycam` v1.1.0+)
-    /// 3. Deprecated standalone Companion (`com.scrcpy.remote.companion`)
-    /// plus Companion v3 socket liveness, NotificationListener permission, and TCP 19527 reachability.
-    public func inspectEcosystemStatus(serial: String, host: String, listenPort: Int) -> AndroidEcosystemStatusReport {
+    /// Lightweight read-only inspection strictly for `com.fengkaobanli.scrcpylink` plus optional
+    /// legacy residue detection (`com.fengkaobanli.scrcpycam`, `com.scrcpy.remote.companion`),
+    /// Companion v3 liveness, NotificationListener, `POST_NOTIFICATIONS`, battery optimization whitelist,
+    /// in-memory `remote_cam_status` (zero `su`), and TCP 19527 reachability.
+    public func inspectEcosystemStatus(
+        serial: String,
+        host: String,
+        listenPort: Int,
+        telemetryPermissions: CompanionPermissionsState? = nil
+    ) -> AndroidEcosystemStatusReport {
         let unifiedDump = runShell(
             serial: serial,
             listenPort: listenPort,
-            command: "dumpsys package \(AndroidCompanionProtocol.unifiedPackageName) 2>/dev/null | grep -E 'versionCode=|versionName=' | head -n 4",
+            command: "dumpsys package \(AndroidCompanionProtocol.unifiedPackageName) 2>/dev/null | grep -E 'versionCode=|versionName=|POST_NOTIFICATIONS' | head -n 12",
             timeoutSeconds: 4.0
         )
         let legacyCamDump = runShell(
             serial: serial,
             listenPort: listenPort,
             command: "dumpsys package \(AndroidCompanionProtocol.legacyCamPackageName) 2>/dev/null | grep -E 'versionCode=|versionName=' | head -n 4",
-            timeoutSeconds: 4.0
+            timeoutSeconds: 3.0
         )
         let legacyDump = runShell(
             serial: serial,
             listenPort: listenPort,
             command: "dumpsys package \(AndroidCompanionProtocol.legacyPackageName) 2>/dev/null | grep -E 'versionCode=|versionName=' | head -n 4",
-            timeoutSeconds: 4.0
+            timeoutSeconds: 3.0
         )
         let listenersOut = runShell(
             serial: serial,
@@ -1168,9 +1535,38 @@ public final class AndroidCompanionBridge {
             command: "settings get secure enabled_notification_listeners 2>/dev/null",
             timeoutSeconds: 3.0
         )
+        let whitelistOut = runShell(
+            serial: serial,
+            listenPort: listenPort,
+            command: "dumpsys deviceidle whitelist 2>/dev/null | grep '\(AndroidCompanionProtocol.unifiedPackageName)'",
+            timeoutSeconds: 3.0
+        )
 
         let pong = ping(serial: serial, listenPort: listenPort)
-        let camPortOpen = Self.probeTCPPortOpen(host: host, port: AndroidCompanionProtocol.camDefaultPort, timeoutSeconds: 1.0)
+        var deviceSdkInt = pong?.sdkInt ?? 0
+        if deviceSdkInt <= 0 {
+            let sdkRaw = runShell(
+                serial: serial,
+                listenPort: listenPort,
+                command: "getprop ro.build.version.sdk 2>/dev/null",
+                timeoutSeconds: 2.0
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            deviceSdkInt = Int(sdkRaw) ?? 0
+        }
+
+        // Pure in-memory read-only remote camera status (never invokes `su`) when Companion is running.
+        let remoteCamStatus: AndroidCompanionProtocol.RemoteCameraCommandResponse? = {
+            guard pong != nil else { return nil }
+            let resp = queryRemoteCameraStatus(serial: serial, listenPort: listenPort, timeoutSeconds: 1.5)
+            // Older v1.2.0 responds with ok=false / Unknown action; ignore invalid responses cleanly.
+            if let resp, resp.ok {
+                return resp
+            }
+            return nil
+        }()
+
+        let effectivePort = remoteCamStatus?.port ?? telemetryPermissions?.remoteCamPort ?? AndroidCompanionProtocol.camDefaultPort
+        let camPortOpen = Self.probeTCPPortOpen(host: host, port: effectivePort, timeoutSeconds: 1.0)
 
         return AndroidEcosystemStatusReport.build(
             serial: serial,
@@ -1178,46 +1574,22 @@ public final class AndroidCompanionBridge {
             legacyCamDumpsysOutput: legacyCamDump,
             legacyDumpsysOutput: legacyDump,
             enabledListenersOutput: listenersOut,
+            deviceIdleWhitelistOutput: whitelistOut,
+            deviceSdkInt: deviceSdkInt,
             pong: pong,
-            camPort: AndroidCompanionProtocol.camDefaultPort,
+            telemetryPermissions: telemetryPermissions,
+            remoteCamCommandStatus: remoteCamStatus,
+            camPort: effectivePort,
             camPortReachable: camPortOpen
         )
     }
 
-    /// Grants notification-listener access via ADB in strict 3-generation priority:
-    /// `com.fengkaobanli.scrcpylink` -> `com.fengkaobanli.scrcpycam` -> `com.scrcpy.remote.companion`.
+    /// Grants notification-listener access via ADB strictly for `com.fengkaobanli.scrcpylink`.
     public func grantNotificationListenerPermission(
         serial: String,
-        listenPort: Int,
-        preferredTarget: AndroidCompanionProtocol.CompanionLaunchTarget? = nil
+        listenPort: Int
     ) -> Bool {
-        let target: AndroidCompanionProtocol.CompanionLaunchTarget
-        if let explicit = preferredTarget, explicit != .none {
-            target = explicit
-        } else {
-            let unifiedVersion = queryInstalledVersionCode(
-                packageName: AndroidCompanionProtocol.unifiedPackageName,
-                serial: serial,
-                listenPort: listenPort
-            )
-            let legacyCamVersion = queryInstalledVersionCode(
-                packageName: AndroidCompanionProtocol.legacyCamPackageName,
-                serial: serial,
-                listenPort: listenPort
-            )
-            let legacyVersion = queryInstalledVersionCode(
-                packageName: AndroidCompanionProtocol.legacyPackageName,
-                serial: serial,
-                listenPort: listenPort
-            )
-            target = AndroidCompanionProtocol.resolvePreferredTarget(
-                unifiedVersionCode: unifiedVersion,
-                legacyCamVersionCode: legacyCamVersion,
-                legacyVersionCode: legacyVersion
-            )
-        }
-
-        let cmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: target)
+        let cmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand()
         let out = runShell(
             serial: serial,
             listenPort: listenPort,
@@ -1236,7 +1608,7 @@ public final class AndroidCompanionBridge {
         }
 
         // Fallback: append component to `settings secure enabled_notification_listeners` without clobbering existing entries.
-        let component = AndroidCompanionProtocol.notificationListenerComponent(for: target)
+        let component = AndroidCompanionProtocol.unifiedNotificationListenerComponent
         let existing = runShell(
             serial: serial,
             listenPort: listenPort,
@@ -1254,6 +1626,140 @@ public final class AndroidCompanionBridge {
         return !putLower.contains("error") && !putLower.contains("exception") && !putLower.contains("denied")
     }
 
+    /// Grants Android 13+ `POST_NOTIFICATIONS` permission via `pm grant` strictly for `com.fengkaobanli.scrcpylink`.
+    public func grantPostNotificationsPermission(
+        serial: String,
+        listenPort: Int
+    ) -> RemoteActionResult {
+        guard isTransportOnline(serial: serial, listenPort: listenPort) else {
+            return RemoteActionResult(
+                succeeded: false,
+                userMessage: NSLocalizedString("ADB device is offline or unreachable. Reconnect ADB and try again.", comment: "Companion ADB offline error"),
+                technicalDetail: "transport offline: \(serial)"
+            )
+        }
+
+        let grantOut = runShell(
+            serial: serial,
+            listenPort: listenPort,
+            command: AndroidCompanionProtocol.buildGrantPostNotificationsShellCommand(),
+            timeoutSeconds: 4.0
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let verifyDump = runShell(
+            serial: serial,
+            listenPort: listenPort,
+            command: "dumpsys package \(AndroidCompanionProtocol.unifiedPackageName) 2>/dev/null | grep -E 'POST_NOTIFICATIONS' | head -n 4",
+            timeoutSeconds: 3.0
+        )
+        let sdkRaw = runShell(
+            serial: serial,
+            listenPort: listenPort,
+            command: "getprop ro.build.version.sdk 2>/dev/null",
+            timeoutSeconds: 2.0
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let sdkInt = Int(sdkRaw) ?? 0
+
+        let verified = AndroidCompanionProtocol.parsePostNotificationsGranted(
+            fromDumpsysPackageOutput: verifyDump,
+            sdkInt: sdkInt
+        )
+        if verified || (!AndroidCompanionProtocol.shellOutputIndicatesPermissionGrantError(grantOut) && grantOut.isEmpty) {
+            return RemoteActionResult(
+                succeeded: true,
+                userMessage: NSLocalizedString("Notification permission granted.", comment: "POST_NOTIFICATIONS grant success"),
+                technicalDetail: ""
+            )
+        }
+
+        let lower = grantOut.lowercased()
+        let userMsg: String
+        if lower.contains("securityexception") || lower.contains("permission denial") || lower.contains("neither user") || lower.contains("not allowed") {
+            userMsg = NSLocalizedString(
+                "Android ROM blocked ADB pm grant (for HyperOS/MIUI, enable \"USB debugging (Security settings)\" or grant Notifications directly on your phone).",
+                comment: "POST_NOTIFICATIONS grant blocked by OEM ROM"
+            )
+        } else {
+            userMsg = NSLocalizedString(
+                "Failed to grant Notification permission via ADB. Please allow notifications for Scrcpy Link Companion in Android Settings.",
+                comment: "POST_NOTIFICATIONS grant failed"
+            )
+        }
+        return RemoteActionResult(
+            succeeded: false,
+            userMessage: userMsg,
+            technicalDetail: String(grantOut.prefix(220))
+        )
+    }
+
+    /// Adds `com.fengkaobanli.scrcpylink` to Doze battery optimization whitelist and grants `RUN_ANY_IN_BACKGROUND`.
+    public func grantBatteryOptimizationWhitelist(
+        serial: String,
+        listenPort: Int
+    ) -> RemoteActionResult {
+        guard isTransportOnline(serial: serial, listenPort: listenPort) else {
+            return RemoteActionResult(
+                succeeded: false,
+                userMessage: NSLocalizedString("ADB device is offline or unreachable. Reconnect ADB and try again.", comment: "Companion ADB offline error"),
+                technicalDetail: "transport offline: \(serial)"
+            )
+        }
+
+        let whitelistCmdOut = runShell(
+            serial: serial,
+            listenPort: listenPort,
+            command: AndroidCompanionProtocol.buildAddBatteryWhitelistShellCommand(),
+            timeoutSeconds: 4.0
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let appOpsOut = runShell(
+            serial: serial,
+            listenPort: listenPort,
+            command: AndroidCompanionProtocol.buildAllowRunAnyInBackgroundShellCommand(),
+            timeoutSeconds: 4.0
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let verifyOut = runShell(
+            serial: serial,
+            listenPort: listenPort,
+            command: "dumpsys deviceidle whitelist 2>/dev/null | grep '\(AndroidCompanionProtocol.unifiedPackageName)'",
+            timeoutSeconds: 3.0
+        )
+        let verified = AndroidCompanionProtocol.parseBatteryWhitelistGranted(fromDeviceIdleWhitelistOutput: verifyOut)
+
+        let combinedDetail = [
+            whitelistCmdOut.isEmpty ? nil : "whitelist: \(whitelistCmdOut)",
+            appOpsOut.isEmpty ? nil : "appops: \(appOpsOut)"
+        ].compactMap { $0 }.joined(separator: " | ")
+
+        if verified {
+            return RemoteActionResult(
+                succeeded: true,
+                userMessage: NSLocalizedString("Battery optimization whitelist and background keep-alive granted.", comment: "Battery whitelist grant success"),
+                technicalDetail: ""
+            )
+        }
+
+        let failedErr = AndroidCompanionProtocol.shellOutputIndicatesPermissionGrantError(whitelistCmdOut)
+            || AndroidCompanionProtocol.shellOutputIndicatesPermissionGrantError(appOpsOut)
+        if !failedErr && whitelistCmdOut.lowercased().contains("added") {
+            return RemoteActionResult(
+                succeeded: true,
+                userMessage: NSLocalizedString("Battery optimization whitelist and background keep-alive granted.", comment: "Battery whitelist grant success"),
+                technicalDetail: ""
+            )
+        }
+
+        return RemoteActionResult(
+            succeeded: false,
+            userMessage: NSLocalizedString(
+                "Could not verify battery optimization exemption via ADB. Please set Scrcpy Link Companion to Unrestricted battery on Android.",
+                comment: "Battery whitelist grant failed"
+            ),
+            technicalDetail: String(combinedDetail.prefix(220))
+        )
+    }
+
     /// Manually stops and uninstalls one or more legacy companion packages (`com.fengkaobanli.scrcpycam`
     /// and/or `com.scrcpy.remote.companion`) to prevent `scrcpy_companion` socket or TCP 19527 port conflicts.
     /// Must ONLY be called after explicit user confirmation.
@@ -1262,10 +1768,7 @@ public final class AndroidCompanionBridge {
         serial: String,
         listenPort: Int
     ) -> LegacyCleanupResult {
-        let allowed = Set([
-            AndroidCompanionProtocol.legacyCamPackageName,
-            AndroidCompanionProtocol.legacyPackageName
-        ])
+        let allowed = Set(AndroidCompanionProtocol.legacyResiduePackageNames)
         let targets = packageNames.filter { allowed.contains($0) }
         guard !targets.isEmpty else {
             return LegacyCleanupResult(removedPackages: [], failedPackages: [], output: "")
@@ -1304,17 +1807,6 @@ public final class AndroidCompanionBridge {
             failedPackages: failed,
             output: outputs.joined(separator: " | ")
         )
-    }
-
-    /// Manually uninstalls the deprecated standalone `com.scrcpy.remote.companion` package.
-    /// Must ONLY be called after explicit user confirmation.
-    public func uninstallLegacyStandaloneCompanion(serial: String, listenPort: Int) -> (success: Bool, output: String) {
-        let result = uninstallLegacyPackages(
-            [AndroidCompanionProtocol.legacyPackageName],
-            serial: serial,
-            listenPort: listenPort
-        )
-        return (result.succeeded, result.output)
     }
 
     public static func probeTCPPortOpen(host: String, port: Int, timeoutSeconds: Double = 1.0) -> Bool {
@@ -1377,52 +1869,6 @@ public final class AndroidCompanionBridge {
             usleep(delayMs * 1000)
         }
         return nil
-    }
-
-    private func installBundledLegacyCompanionAPK(serial: String, listenPort: Int) -> Bool {
-        guard let localPath = Bundle.main.path(forResource: AndroidCompanionProtocol.bundledResourceName, ofType: "")
-            ?? Bundle.main.path(forResource: AndroidCompanionProtocol.bundledResourceName, ofType: "apk") else {
-            setStatusNote("Bundled Companion APK missing")
-            return false
-        }
-
-        var pushRC: Int32 = -1
-        let pushOut = ADBClient.shared().executeADBCommand(
-            ["-s", serial, "push", localPath, AndroidCompanionProtocol.remoteTmpApkPath],
-            returnCode: &pushRC
-        )
-        guard pushRC == 0 else {
-            setStatusNote("Companion APK push failed: \(pushOut.prefix(80))")
-            return false
-        }
-
-        var installOut = runShell(
-            serial: serial,
-            listenPort: listenPort,
-            command: "pm install -r -g \(AndroidCompanionProtocol.remoteTmpApkPath) 2>&1",
-            timeoutSeconds: 20.0
-        )
-        if !installOut.contains("Success") {
-            installOut = runShell(
-                serial: serial,
-                listenPort: listenPort,
-                command: "pm install -r \(AndroidCompanionProtocol.remoteTmpApkPath) 2>&1",
-                timeoutSeconds: 20.0
-            )
-        }
-        _ = runShell(
-            serial: serial,
-            listenPort: listenPort,
-            command: "rm -f \(AndroidCompanionProtocol.remoteTmpApkPath)",
-            timeoutSeconds: 3.0
-        )
-
-        if installOut.contains("Success") {
-            return true
-        }
-        let reason = installOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100)
-        setStatusNote("Companion APK install blocked: \(reason.isEmpty ? "enable Install via USB" : String(reason))")
-        return false
     }
 
     private func runShell(serial: String, listenPort: Int, command: String, timeoutSeconds: Double) -> String {

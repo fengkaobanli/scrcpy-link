@@ -150,14 +150,36 @@ public struct CompanionMediaState: Equatable {
     )
 }
 
-public struct CompanionPermissionsState: Equatable {
+public struct CompanionPermissionsState: Equatable, Sendable {
     public let notificationListenerEnabled: Bool
     public let postNotificationsEnabled: Bool
+    public let ignoringBatteryOptimizations: Bool
+    public let remoteCamRunning: Bool
+    public let remoteCamPort: Int
     public let companionVersion: Int
+
+    public init(
+        notificationListenerEnabled: Bool,
+        postNotificationsEnabled: Bool,
+        ignoringBatteryOptimizations: Bool = false,
+        remoteCamRunning: Bool = false,
+        remoteCamPort: Int = AndroidCompanionProtocol.camDefaultPort,
+        companionVersion: Int
+    ) {
+        self.notificationListenerEnabled = notificationListenerEnabled
+        self.postNotificationsEnabled = postNotificationsEnabled
+        self.ignoringBatteryOptimizations = ignoringBatteryOptimizations
+        self.remoteCamRunning = remoteCamRunning
+        self.remoteCamPort = remoteCamPort
+        self.companionVersion = companionVersion
+    }
 
     public static let unknown = CompanionPermissionsState(
         notificationListenerEnabled: false,
         postNotificationsEnabled: false,
+        ignoringBatteryOptimizations: false,
+        remoteCamRunning: false,
+        remoteCamPort: AndroidCompanionProtocol.camDefaultPort,
         companionVersion: 0
     )
 }
@@ -174,10 +196,8 @@ public enum CompanionHubEvent: Equatable {
 public enum CompanionHubProtocolParser {
     public static let notificationListenerComponent = AndroidCompanionProtocol.unifiedNotificationListenerComponent
 
-    public static func buildAllowNotificationListenerShellCommand(
-        for target: AndroidCompanionProtocol.CompanionLaunchTarget = .unified
-    ) -> String {
-        AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: target)
+    public static func buildAllowNotificationListenerShellCommand() -> String {
+        AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand()
     }
 
     public static func buildCommandLine(action: String, extras: [String: Any] = [:]) -> String {
@@ -269,9 +289,13 @@ public enum CompanionHubProtocolParser {
             ))
 
         case "permissions":
+            let rawPort = intVal(obj["remote_cam_port"])
             return .permissions(CompanionPermissionsState(
                 notificationListenerEnabled: boolVal(obj["notification_listener"]),
                 postNotificationsEnabled: boolVal(obj["post_notifications"]),
+                ignoringBatteryOptimizations: boolVal(obj["ignoring_battery_optimizations"]),
+                remoteCamRunning: boolVal(obj["remote_cam_running"]),
+                remoteCamPort: rawPort > 0 ? rawPort : AndroidCompanionProtocol.camDefaultPort,
                 companionVersion: intVal(obj["companion_version"])
             ))
 
@@ -574,8 +598,6 @@ public final class AndroidCompanionHubClient: ObservableObject {
             let startResult = AndroidCompanionBridge.shared.startCompanionWithDiagnostics(
                 serial: serial,
                 listenPort: listenPort,
-                forceReinstall: false,
-                allowLegacyAPKInstallFallback: true,
                 bypassCooldown: (consecutiveFailures == 0),
                 collectExtendedDiagnostics: false
             )
@@ -711,10 +733,9 @@ public final class AndroidCompanionHubClient: ObservableObject {
         grantNotificationListenerAccessSilently()
     }
 
-    /// Attempts silent ADB grant (`cmd notification allow_listener ...`), prioritizing the primary
-    /// `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`) component and falling back to legacy
-    /// `com.fengkaobanli.scrcpycam` / `com.scrcpy.remote.companion` if primary v1.2.0+ is absent;
-    /// opens Android notification settings on failure when requested.
+    /// Attempts silent ADB grant (`cmd notification allow_listener ...`) strictly for
+    /// `Scrcpy Link Companion` (`com.fengkaobanli.scrcpylink`); opens Android notification
+    /// settings on failure when requested.
     public func grantNotificationListenerAccessSilently(openSettingsOnFailure: Bool = false) {
         let targetSerial = serial
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

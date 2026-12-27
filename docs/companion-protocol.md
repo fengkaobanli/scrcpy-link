@@ -13,17 +13,19 @@
 
 ---
 
-## 2. 导出组件、Service Action 与三代包名兼容
+## 2. 导出组件、Service Action 与唯一包名契约
 
-### 2.1 三代包名优先级与完整组件名
+### 2.1 唯一运行包名与完整组件名
 
-| 优先级 | 包名 | 最低版本 | `CompanionService` | `CompanionNotificationListener` | `CompanionLaunchActivity` |
-| :-: | --- | --- | --- | --- | --- |
-| **1（主推）** | `com.fengkaobanli.scrcpylink` | `v1.2.0` (`versionCode >= 3`) | `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService` | `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener` | `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity` |
-| **2（兼容）** | `com.fengkaobanli.scrcpycam` | `v1.1.0` (`versionCode >= 2`) | `com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService` | `com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener` | `com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity` |
-| **3（兜底）** | `com.scrcpy.remote.companion` | `versionCode > 0` | `com.scrcpy.remote.companion/.CompanionService` | `com.scrcpy.remote.companion/.CompanionNotificationListener` | `com.scrcpy.remote.companion/.CompanionLaunchActivity` |
+| 角色 | 包名 | 最低版本 | `CompanionService` | `CompanionNotificationListener` | `CompanionLaunchActivity` |
+| --- | --- | --- | --- | --- | --- |
+| **唯一运行目标** | `com.fengkaobanli.scrcpylink` | `v1.2.1` (`versionCode >= 4`，基础伴生最低 `v1.2.0` / `versionCode >= 3`) | `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService` | `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener` | `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity` |
 
-> iOS 端自动授权通知使用权命令：`cmd notification allow_listener <NotificationListenerComponent>`。当第 1 顺位主包与旧包并存时，iOS 端提示端口/套接字冲突并支持 `am force-stop <pkg>` + `pm uninstall <pkg>` 一键清理。
+> - iOS 端自动授权与保活命令（严格针对 `com.fengkaobanli.scrcpylink`）：
+>   - 通知使用权：`cmd notification allow_listener com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener`
+>   - Android 13+ 通知权限：`pm grant com.fengkaobanli.scrcpylink android.permission.POST_NOTIFICATIONS`
+>   - 电池优化白名单与后台豁免：`dumpsys deviceidle whitelist +com.fengkaobanli.scrcpylink` + `cmd appops set com.fengkaobanli.scrcpylink RUN_ANY_IN_BACKGROUND allow`
+> - 旧包残留清理：iOS 端不再支持旧包（`com.fengkaobanli.scrcpycam`、`com.scrcpy.remote.companion`）的运行降级；检测到残留时提示通道/端口冲突，并支持二次确认后执行 `am force-stop <pkg>` + `pm uninstall <pkg>` 一键清理。
 
 ### 2.2 支持的 Service Action（兼容新旧双代）
 

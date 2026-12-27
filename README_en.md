@@ -67,11 +67,11 @@ Dual-phone users and iPad productivity enthusiasts have long been stuck between 
 - **Multi-IP Card Unification & Smart Endpoint Probing**: Merges your Android device's **Home Wi-Fi, Office Wi-Fi, and Tailscale overlay IPs** into a single device card, while **collapsing and refreshing rotated wireless ADB ports on the same IP** so stale entries never pile up. Tapping connect probes endpoints in parallel and lets you manually pick a specific endpoint if all time out.
 - **Pre-Launch Lock-Screen Detection & Unlock Mini-Window**: Detects a locked Android screen before launching an app and opens a dedicated **gesture-safe unlock mini-window** (with quick Wake / Swipe-Up buttons and a blind PIN/password fallback for `FLAG_SECURE` lock screens—cleared immediately after sending and never stored). Once unlocked, the mini-window closes automatically and launches your target app seamlessly.
 
-### 3. Root-Free Companion (`Scrcpy Link Companion v1.2.0`) & Everyday Polish
-- **Dual-Tab Android Architecture — Zero Root Friction**: Rebranded to **`Scrcpy Link Companion`** (package `com.fengkaobanli.scrcpylink`, `v1.2.0` / `versionCode 3`) with a clean two-tab layout:
+### 3. Root-Free Companion (`Scrcpy Link Companion v1.2.1`) & Everyday Polish
+- **Dual-Tab Android Architecture — Zero Root Friction**: Branded **`Scrcpy Link Companion`** (sole active package `com.fengkaobanli.scrcpylink`, `v1.2.1` / `versionCode 4`) with a clean two-tab layout:
   - **Tab 1 · Companion (Default Landing, 100% Root-Free)**: Never invokes `su` on startup; offers one-tap companion service toggle (with live iOS subscriber count) and a 4-item root-free readiness checklist (Notification permission, Notification Access, Battery Optimization whitelist, read-only Wireless Debugging status) for **live app icon/clone sync, real-time notification forwarding, and remote media controls** across any Android brand;
-  - **Tab 2 · Root Tools (On-Demand Probing)**: Probes Root / ReCam / LSPosed strictly on demand when opened, isolating virtual camera and haptic sync controls cleanly.
-  - **3-Generation iOS Compatibility & Cleanup**: iOS prioritizes `com.fengkaobanli.scrcpylink` while staying seamlessly backward-compatible with legacy `com.fengkaobanli.scrcpycam` and `com.scrcpy.remote.companion`, with automatic residue detection and one-tap uninstall to prevent socket/port conflicts.
+  - **Tab 2 · Root Tools (On-Demand Probing)**: Probes Root / ReCam / LSPosed strictly on demand when opened, isolating virtual camera and haptic sync controls cleanly;
+  - **iOS One-Tap Remote Control & Legacy Cleanup**: Directly **start/stop TCP 19527 Remote Camera & Haptics**, grant **Android 13+ Notification Permission** & **Notification Access**, and apply **Battery Optimization Whitelist** right from iOS Settings; detects legacy `com.fengkaobanli.scrcpycam` / `com.scrcpy.remote.companion` residue for confirmed one-tap uninstall.
 - **Thoughtful Daily-Driver Refinements**:
   - Classic Android **3-button navigation bar** (Back / Home / Recents);
   - **Edge-gesture guard toggle** to stop iOS/iPadOS back-swipe collisions;
@@ -93,12 +93,12 @@ Dual-phone users and iPad productivity enthusiasts have long been stuck between 
 
 ## 3-Minute Quick Start
 
-Download the latest release assets from [**GitHub Releases (`v4.8.0`)**](https://github.com/fengkaobanli/scrcpy-link/releases/latest):
+Download the latest release assets from [**GitHub Releases (`v4.9.0`)**](https://github.com/fengkaobanli/scrcpy-link/releases/latest):
 
 | Platform | Release Asset | Identifier & Version | Notes |
 | --- | --- | --- | --- |
 | **iOS / iPadOS** | `Scrcpy-Remote-Cam-SideStore.ipa` | `com.mobile.scrcpy-ios.remotecam` · `scrcpy2cam://` | Unsigned SideStore / AltStore-friendly IPA (Extensions stripped to save App IDs; installs side-by-side with upstream) |
-| **Android** | `scrcpy-link-companion-release.apk` / `scrcpy-link-companion-debug.apk` | `com.fengkaobanli.scrcpylink` · `v1.2.0` | **Scrcpy Link Companion (Dual-Tab)**: Root-free Companion tab by default (icons/notifications/media sync); switch to Root Tools tab for System ReCam / LSPosed virtual camera & haptics |
+| **Android** | `scrcpy-link-companion-release.apk` / `scrcpy-link-companion-debug.apk` | `com.fengkaobanli.scrcpylink` · `v1.2.1` | **Scrcpy Link Companion (Dual-Tab)**: Root-free Companion tab by default (icons/notifications/media sync); supports iOS one-tap remote start/stop for TCP `19527` virtual camera & haptics |
 
 ### Step 1: Root-Free Mirroring & iPad Multi-Window (~1 min)
 1. Sideload `Scrcpy-Remote-Cam-SideStore.ipa` onto your iPhone or iPad via SideStore / AltStore.
@@ -107,7 +107,7 @@ Download the latest release assets from [**GitHub Releases (`v4.8.0`)**](https:/
 
 ### Step 2: Root-Free Companion Service (App Icons + Notification & Media Sync)
 1. Install `scrcpy-link-companion-release.apk` on Android and open **Scrcpy Link Companion**. It lands directly on the **Companion** tab (100% Root-free, zero `su` prompts)—complete the checklist permissions and start the companion service.
-2. iOS automatically detects the new companion bridge (and offers one-tap cleanup if legacy `com.fengkaobanli.scrcpycam` or standalone companion packages remain)—unlocking crisp app icons, clone badges, real-time notification sync, and media playback controls.
+2. From iOS Settings you can remotely start the companion service, grant notification permissions & battery optimization whitelist in one tap (and uninstall any legacy package residue)—unlocking crisp app icons, clone badges, real-time notification sync, and media playback controls.
 
 ### Step 3 (Optional Advanced): Root / LSPosed Remote Virtual Camera & Haptics
 1. On a rooted Android device, open **Scrcpy Link Companion** and switch to the **Root Tools** tab:

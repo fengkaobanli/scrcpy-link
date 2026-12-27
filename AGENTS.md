@@ -15,7 +15,7 @@
 
 | 子系统 | 深度文档 | 关键源码路径 |
 | --- | --- | --- |
-| 全局架构与数据流 | [docs/architecture.md](docs/architecture.md) | 跨端总览、8 大模块地图、三代包名兼容 |
+| 全局架构与数据流 | [docs/architecture.md](docs/architecture.md) | 跨端总览、8 大模块地图、唯一伴生包契约 |
 | 连接管理与多 IP 解析 | [docs/ios-guide.md](docs/ios-guide.md#4-多-ip-与-tailscale-端点解析架构) | `scrcpy-app/Scrcpy Remote/{Session*,DeviceEndpointResolver,DeviceIdentity*,TailscaleManager}.swift` |
 | ADB 传输、扫码配对与发现 | [docs/ios-guide.md](docs/ios-guide.md#3-adb-传输与锁竞争铁律) | `scrcpy-app/ADBClient/*`、`ADBDiscoveryService.swift`、`ADBWirelessPairing.swift`、`ADBQRPairingView.swift` |
 | 主屏投屏、SDL3 音频与移植层 | [docs/ios-guide.md](docs/ios-guide.md#2-porting-原生静态库与-sdl3-补丁) | `porting/{src,include,scripts,server,libtsnet}/`、`scrcpy-app/{Scrcpy SDL,VNCClient}/`、`SDL*+Extend.*` |
@@ -36,9 +36,9 @@
 6. **`porting/` 静态库与 CI 缓存键联动**：SDL3 3.4.8 必须静态构建并保留 3 处补丁（`UITouchTypeIndirectPointer`、Metal `mtlcmdbuffer commit`、`SCRCPY_IOS_AUDIO_MIX_MODE`）及 `-DCFRunLoopRunInMode=CFRunLoopRunInMode_fix`；修改 `porting/` 补丁或依赖后，**必须更新 `build-ios-ipa.yml` 缓存键后缀**（当前 `adbfix4-telemetry-complete`）。
 7. **ADB 无锁预探活与 3s fail-open**：进入 `ADBClient.commandLock` 前必须通过无锁 `preProbeTCPReachableForTarget:` 快速剔除不可达目标，防止 75s 锁饥饿；锁屏探测必须走无锁 POSIX socket 且保持 3s 硬超时 fail-open（防 HyperOS 卡死）。
 8. **iPadOS 解锁小窗禁改回 `.sheet`**：必须保持 `.overFullScreen` 非拖拽容器 + `NativeVirtualAppDisplayUIView` 屏蔽祖先 `UIPanGestureRecognizer` 竞争，避免 iPadOS form-sheet 劫持手势导致小窗被拖走。
-9. **SideStore IPA 剥离与 CI 测试盲区**：CI 打包 IPA 会剥离 `PlugIns/`（`ScrcpyLiveActivityWidgetExtension.appex`）；且 `build-ios-ipa.yml` 仅自动运行 `-only-testing:"Scrcpy Remote Tests/RemoteCameraProtocolTests"`，**其余 8 个测试套件需在本地主动补跑**；`main` 推送仅更新滚动预发布 `v4.6.0-remotecam-preview`，绝不覆盖正式 tag。
+9. **SideStore IPA 剥离与 CI 测试盲区**：CI 打包 IPA 会剥离 `PlugIns/`（`ScrcpyLiveActivityWidgetExtension.appex`）；且 `build-ios-ipa.yml` 仅自动运行 `-only-testing:"Scrcpy Remote Tests/RemoteCameraProtocolTests"`，**其余 8 个测试套件需在本地主动补跑**；`main` 推送仅上传 Actions Artifact，绝不自动覆盖或复活任何 GitHub Release。
 10. **Android `applicationId` 与 `namespace`/组件类名刻意分离**：`applicationId = com.fengkaobanli.scrcpylink`，但 `namespace = com.fengkaobanli.scrcpycam`、Xposed 入口 `com.fengkaobanli.scrcpycam.hook.VirtualCamHookEntry`、导出组件 `com.scrcpy.remote.companion.{CompanionService,CompanionNotificationListener,CompanionLaunchActivity}` **严禁重命名**，否则破坏 LSPosed 与 iOS 显式启动契约。
-11. **Android Tab 1 冷启动零 `su` + iOS 三代包名兼容**：冷启动落 Tab 1（基础伴生）期间严禁执行 `su` / ReCam 探测（`TabAndRootProbePolicy`）；iOS 端保持三代包名优先级 `com.fengkaobanli.scrcpylink` → `com.fengkaobanli.scrcpycam` → `com.scrcpy.remote.companion` 及旧包残留清理。
+11. **Android Tab 1 冷启动零 `su` + iOS 唯一伴生包契约**：冷启动落 Tab 1（基础伴生）期间严禁执行 `su` / ReCam 探测（`TabAndRootProbePolicy`）；iOS 端仅认唯一运行包 `com.fengkaobanli.scrcpylink`（v1.2.1 / `versionCode >= 4` 支持远程启停 TCP 19527），对旧包 `com.fengkaobanli.scrcpycam` 与 `com.scrcpy.remote.companion` 仅提供残留检测与二次确认卸载，不再保留运行降级或内嵌旧 APK。
 
 ## 4. 常用构建与验证命令（已脱敏）
 
@@ -67,7 +67,7 @@ python3 scripts/generate_app_icons.py --bg-color '#14161B'
 
 | 触发代码/配置变更 | 必须同步更新的文档 | 必跑校验 |
 | --- | --- | --- |
-| 新增/重组子系统、变更三代包名兼容策略 | `AGENTS.md` 路由表 + `docs/architecture.md` | `python3 scripts/check_docs.py` |
+| 新增/重组子系统、变更伴生包契约或清理策略 | `AGENTS.md` 路由表 + `docs/architecture.md` | `python3 scripts/check_docs.py` |
 | 修改 `localabstract:scrcpy_companion` 命令/字段/Action/组件名 | `docs/companion-protocol.md` + `android-cam/README.md` | `python3 scripts/check_docs.py` |
 | 修改 `SCAM v1` / `SCMC v1` 帧头、codec、`EVT_HAPTIC` 或端口 | `docs/remote-camera-protocol.md` | `python3 scripts/check_docs.py` |
 | 修改 `porting/` 补丁、SDL3/FFmpeg/ADB 依赖、CI 缓存键或断言 | `AGENTS.md` 铁律 + `docs/ios-guide.md` | `python3 scripts/check_docs.py` |

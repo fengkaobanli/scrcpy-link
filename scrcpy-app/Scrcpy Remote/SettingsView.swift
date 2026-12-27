@@ -2798,7 +2798,7 @@ struct RemoteCameraSettingsView: View {
 
             Section(
                 header: Text(NSLocalizedString("Scrcpy Link Companion (Android)", comment: "Unified Scrcpy Link Companion section header")),
-                footer: Text(NSLocalizedString("Android uses Scrcpy Link Companion v1.2.0+ (com.fengkaobanli.scrcpylink) for root-free Companion sync as well as optional Root Remote Camera & Haptics.", comment: "Remote camera settings unified companion note"))
+                footer: Text(NSLocalizedString("Android uses Scrcpy Link Companion v1.2.1+ (com.fengkaobanli.scrcpylink) for root-free Companion sync as well as optional Root Remote Camera & Haptics.", comment: "Remote camera settings unified companion note"))
             ) {
                 NavigationLink(destination: MultiWindowAndLauncherSettingsView()) {
                     HStack(spacing: 10) {

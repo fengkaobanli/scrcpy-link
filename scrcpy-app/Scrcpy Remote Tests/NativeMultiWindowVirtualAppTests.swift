@@ -808,22 +808,18 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(iconEvent?.packageName == "com.tencent.mm")
         #expect(iconEvent?.pngData == fakePng)
 
-        // Verify the compiled companion DEX & signed Companion APK are both bundled inside the host app
+        // Verify the compiled app-helper DEX is bundled inside the host app (legacy standalone companion APK was removed)
         let bundledJar = Bundle.main.path(forResource: "scrcpy-app-helper", ofType: "")
             ?? Bundle.main.path(forResource: "scrcpy-app-helper", ofType: "jar")
         #expect(bundledJar != nil)
 
-        let bundledAPK = Bundle.main.path(forResource: AndroidCompanionProtocol.bundledResourceName, ofType: "")
-            ?? Bundle.main.path(forResource: AndroidCompanionProtocol.bundledResourceName, ofType: "apk")
-        #expect(bundledAPK != nil)
-
-        // Companion socket protocol framing tests (Scrcpy Link Companion v1.2.0+ contract)
+        // Companion socket protocol framing tests (Scrcpy Link Companion v1.2.1+ contract)
         #expect(AndroidCompanionProtocol.unifiedPackageName == "com.fengkaobanli.scrcpylink")
-        #expect(AndroidCompanionProtocol.unifiedExpectedVersionCode == 3)
-        #expect(AndroidCompanionProtocol.unifiedExpectedVersionName == "1.2.0")
-        #expect(AndroidCompanionProtocol.expectedVersionCode == 3)
-        #expect(AndroidCompanionProtocol.legacyCamPackageName == "com.fengkaobanli.scrcpycam")
-        #expect(AndroidCompanionProtocol.legacyCamExpectedVersionCode == 2)
+        #expect(AndroidCompanionProtocol.unifiedMinimumCompanionVersionCode == 3)
+        #expect(AndroidCompanionProtocol.unifiedExpectedVersionCode == 4)
+        #expect(AndroidCompanionProtocol.unifiedExpectedVersionName == "1.2.1")
+        #expect(AndroidCompanionProtocol.remoteCamControlMinVersionCode == 4)
+        #expect(AndroidCompanionProtocol.expectedVersionCode == 4)
         #expect(AndroidCompanionProtocol.expectedProtocolVersion == 3)
         #expect(AndroidCompanionProtocol.buildListRequest(extraClones: ["com.tencent.mm", "bad pkg"]) == "LIST extra_clones=com.tencent.mm\n")
         #expect(AndroidCompanionProtocol.buildIconsRequest(mode: "auto", iconSize: 112, includeSystemApps: false, extraClones: ["com.tencent.mm"]) == "ICONS mode=auto size=112 system=0 extra_clones=com.tencent.mm\n")
@@ -946,10 +942,14 @@ struct NativeMultiWindowVirtualAppTests {
         }
 
         let permsJSON = """
-        {"type":"permissions","notification_listener":true,"post_notifications":true,"companion_version":3}
+        {"type":"permissions","notification_listener":true,"post_notifications":true,"ignoring_battery_optimizations":true,"remote_cam_running":true,"remote_cam_port":19527,"companion_version":3}
         """
         if case let .permissions(perms)? = CompanionHubProtocolParser.parseEventLine(permsJSON) {
             #expect(perms.notificationListenerEnabled == true)
+            #expect(perms.postNotificationsEnabled == true)
+            #expect(perms.ignoringBatteryOptimizations == true)
+            #expect(perms.remoteCamRunning == true)
+            #expect(perms.remoteCamPort == 19527)
             #expect(perms.companionVersion == 3)
         } else {
             Issue.record("Failed to parse permissions JSON")
@@ -957,16 +957,12 @@ struct NativeMultiWindowVirtualAppTests {
 
         #expect(CompanionHubProtocolParser.notificationListenerComponent == "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener")
         #expect(CompanionHubProtocolParser.buildAllowNotificationListenerShellCommand() == "cmd notification allow_listener com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener 2>&1")
-        #expect(CompanionHubProtocolParser.buildAllowNotificationListenerShellCommand(for: .legacyCam) == "cmd notification allow_listener com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener 2>&1")
         let cmdLine = CompanionHubProtocolParser.buildCommandLine(action: "set_volume", extras: ["stream": "music", "value": 10])
         #expect(cmdLine.hasPrefix("CMD {") && cmdLine.contains("set_volume") && cmdLine.hasSuffix("\n"))
     }
 
-    @Test func unifiedScrcpyCam_contractCommandsStatusAndBackwardCompatibility() {
-        // 1. Exact 3-generation Android contract constants:
-        //    Gen 1 (Primary):    `com.fengkaobanli.scrcpylink` (v1.2.0 / versionCode >= 3)
-        //    Gen 2 (Legacy Cam): `com.fengkaobanli.scrcpycam`  (v1.1.0 / versionCode >= 2)
-        //    Gen 3 (Legacy App): `com.scrcpy.remote.companion`
+    @Test func unifiedScrcpyLink_contractCommandsRemoteCamAndResidueCleanup() {
+        // 1. Single active Android contract (`com.fengkaobanli.scrcpylink`, v1.2.1 / versionCode >= 4)
         #expect(AndroidCompanionProtocol.unifiedPackageName == "com.fengkaobanli.scrcpylink")
         #expect(AndroidCompanionProtocol.unifiedServiceComponent == "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService")
         #expect(AndroidCompanionProtocol.unifiedStartAction == "com.fengkaobanli.scrcpylink.action.COMPANION_START")
@@ -974,220 +970,148 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(AndroidCompanionProtocol.unifiedNotificationListenerComponent == "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener")
         #expect(AndroidCompanionProtocol.unifiedLaunchActivityComponent == "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity")
 
-        #expect(AndroidCompanionProtocol.legacyCamPackageName == "com.fengkaobanli.scrcpycam")
-        #expect(AndroidCompanionProtocol.legacyCamServiceComponent == "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService")
-        #expect(AndroidCompanionProtocol.legacyCamStartAction == "com.fengkaobanli.scrcpycam.action.COMPANION_START")
-        #expect(AndroidCompanionProtocol.legacyCamNotificationListenerComponent == "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener")
-        #expect(AndroidCompanionProtocol.legacyCamLaunchActivityComponent == "com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity")
-
         // Verify v4-B CompanionCardIcon asset is bundled in main app bundle
         #expect(UIImage(named: "CompanionCardIcon") != nil)
 
-        // 2. 3-generation preferred target resolution + launch / grant / uninstall shell commands
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 3, legacyCamVersionCode: 0, legacyVersionCode: 0) == .unified)
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 3, legacyCamVersionCode: 2, legacyVersionCode: 3) == .unified)
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 2, legacyCamVersionCode: 2, legacyVersionCode: 3) == .legacyCam)
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 0, legacyCamVersionCode: 2, legacyVersionCode: 3) == .legacyCam)
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 0, legacyCamVersionCode: 2, legacyVersionCode: 0) == .legacyCam)
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 0, legacyCamVersionCode: 1, legacyVersionCode: 3) == .legacy)
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 0, legacyCamVersionCode: 1, legacyVersionCode: 0) == .none)
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 0, legacyCamVersionCode: 0, legacyVersionCode: 3) == .legacy)
-        #expect(AndroidCompanionProtocol.resolvePreferredTarget(unifiedVersionCode: 0, legacyCamVersionCode: 0, legacyVersionCode: 0) == .none)
-
-        let unifiedStartCmd = AndroidCompanionProtocol.buildStartServiceShellCommand(for: .unified)
+        // 2. ADB launch, permission grant, battery whitelist, and residue cleanup commands
+        let unifiedStartCmd = AndroidCompanionProtocol.buildStartServiceShellCommand()
         #expect(unifiedStartCmd.contains("am start-foreground-service -n com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService"))
         #expect(unifiedStartCmd.contains("am startservice -n com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService"))
-        let unifiedFgsCmd = AndroidCompanionProtocol.buildStartForegroundServiceShellCommand(for: .unified)
-        #expect(unifiedFgsCmd == "am start-foreground-service --user 0 -a com.fengkaobanli.scrcpylink.action.COMPANION_START -n com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService 2>&1")
-        let unifiedBgCmd = AndroidCompanionProtocol.buildStartBackgroundServiceShellCommand(for: .unified)
-        #expect(unifiedBgCmd == "am startservice --user 0 -a com.fengkaobanli.scrcpylink.action.COMPANION_START -n com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService 2>&1")
-        let unifiedLaunchCmd = AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: .unified)
-        #expect(unifiedLaunchCmd == "am start --user 0 -f 0x10000000 -n com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity 2>&1")
-        let unifiedGrantCmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: .unified)
-        #expect(unifiedGrantCmd == "cmd notification allow_listener com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener 2>&1")
-
-        let legacyCamFgsCmd = AndroidCompanionProtocol.buildStartForegroundServiceShellCommand(for: .legacyCam)
-        #expect(legacyCamFgsCmd == "am start-foreground-service --user 0 -a com.fengkaobanli.scrcpycam.action.COMPANION_START -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService 2>&1")
-        let legacyCamBgCmd = AndroidCompanionProtocol.buildStartBackgroundServiceShellCommand(for: .legacyCam)
-        #expect(legacyCamBgCmd == "am startservice --user 0 -a com.fengkaobanli.scrcpycam.action.COMPANION_START -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionService 2>&1")
-        let legacyCamLaunchCmd = AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: .legacyCam)
-        #expect(legacyCamLaunchCmd == "am start --user 0 -f 0x10000000 -n com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionLaunchActivity 2>&1")
-        let legacyCamGrantCmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: .legacyCam)
-        #expect(legacyCamGrantCmd == "cmd notification allow_listener com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener 2>&1")
-
-        let legacyStartCmd = AndroidCompanionProtocol.buildStartServiceShellCommand(for: .legacy)
-        #expect(legacyStartCmd.contains("com.scrcpy.remote.companion/.CompanionService"))
-        let legacyLaunchCmd = AndroidCompanionProtocol.buildLaunchTrampolineShellCommand(for: .legacy)
-        #expect(legacyLaunchCmd == "am start --user 0 -f 0x10000000 -n com.scrcpy.remote.companion/.CompanionLaunchActivity 2>&1")
-        let legacyGrantCmd = AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand(for: .legacy)
-        #expect(legacyGrantCmd == "cmd notification allow_listener com.scrcpy.remote.companion/.CompanionNotificationListener 2>&1")
+        #expect(AndroidCompanionProtocol.buildStartForegroundServiceShellCommand() == "am start-foreground-service --user 0 -a com.fengkaobanli.scrcpylink.action.COMPANION_START -n com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService 2>&1")
+        #expect(AndroidCompanionProtocol.buildStartBackgroundServiceShellCommand() == "am startservice --user 0 -a com.fengkaobanli.scrcpylink.action.COMPANION_START -n com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService 2>&1")
+        #expect(AndroidCompanionProtocol.buildLaunchTrampolineShellCommand() == "am start --user 0 -f 0x10000000 -n com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity 2>&1")
+        #expect(AndroidCompanionProtocol.buildAllowNotificationListenerShellCommand() == "cmd notification allow_listener com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener 2>&1")
+        #expect(AndroidCompanionProtocol.buildGrantPostNotificationsShellCommand() == "pm grant com.fengkaobanli.scrcpylink android.permission.POST_NOTIFICATIONS 2>&1")
+        #expect(AndroidCompanionProtocol.buildAddBatteryWhitelistShellCommand() == "dumpsys deviceidle whitelist +com.fengkaobanli.scrcpylink 2>&1")
+        #expect(AndroidCompanionProtocol.buildAllowRunAnyInBackgroundShellCommand() == "cmd appops set com.fengkaobanli.scrcpylink RUN_ANY_IN_BACKGROUND allow 2>&1")
         #expect(AndroidCompanionProtocol.buildUninstallPackageCommand(AndroidCompanionProtocol.legacyCamPackageName) == "pm uninstall com.fengkaobanli.scrcpycam 2>&1")
         #expect(AndroidCompanionProtocol.buildStopPackageCommand(AndroidCompanionProtocol.legacyCamPackageName) == "am force-stop com.fengkaobanli.scrcpycam 2>&1")
-        #expect(AndroidCompanionProtocol.buildUninstallLegacyCompanionCommand() == "pm uninstall com.scrcpy.remote.companion 2>&1")
-        #expect(AndroidCompanionProtocol.buildStopLegacyCompanionCommand() == "am force-stop com.scrcpy.remote.companion 2>&1")
+        #expect(AndroidCompanionProtocol.buildUninstallPackageCommand(AndroidCompanionProtocol.legacyPackageName) == "pm uninstall com.scrcpy.remote.companion 2>&1")
+        #expect(AndroidCompanionProtocol.buildStopPackageCommand(AndroidCompanionProtocol.legacyPackageName) == "am force-stop com.scrcpy.remote.companion 2>&1")
 
-        // 3. `enabled_notification_listeners` 3-generation parsing without cross-package false positives + safe merge
+        // 3. Remote Camera v1.2.1 CMD request framing & response parsing
+        #expect(AndroidCompanionProtocol.buildRemoteCamCommandLine(op: AndroidCompanionProtocol.remoteCamStartOp) == "CMD {\"op\":\"start_remote_cam\"}\n")
+        #expect(AndroidCompanionProtocol.buildRemoteCamCommandLine(op: AndroidCompanionProtocol.remoteCamStopOp) == "CMD {\"op\":\"stop_remote_cam\"}\n")
+        #expect(AndroidCompanionProtocol.buildRemoteCamCommandLine(op: AndroidCompanionProtocol.remoteCamStatusOp) == "CMD {\"op\":\"remote_cam_status\"}\n")
+
+        let okCamJson = """
+        {"ok":true,"op":"start_remote_cam","action":"start_remote_cam","running":true,"starting":false,"port":19527,"engine":"system_recam","streaming":false,"client_connected":false,"haptic_enabled":true,"lsposed_active":false,"launched_via":"direct","error_code":"","error":""}
+        """
+        let parsedCamOk = AndroidCompanionProtocol.parseRemoteCamCommandResponse(okCamJson)
+        #expect(parsedCamOk?.ok == true)
+        #expect(parsedCamOk?.op == "start_remote_cam")
+        #expect(parsedCamOk?.running == true)
+        #expect(parsedCamOk?.starting == false)
+        #expect(parsedCamOk?.port == 19527)
+        #expect(parsedCamOk?.engine == "system_recam")
+        #expect(parsedCamOk?.hapticEnabled == true)
+        #expect(parsedCamOk?.launchedVia == "direct")
+        #expect(parsedCamOk?.errorCode == "")
+
+        let errCamJson = """
+        {"ok":false,"op":"start_remote_cam","action":"start_remote_cam","running":false,"starting":false,"port":19527,"engine":"system_recam","streaming":false,"client_connected":false,"haptic_enabled":true,"lsposed_active":false,"launched_via":"trampoline_failed","error_code":"fgs_start_blocked","error":"ForegroundServiceStartNotAllowedException"}
+        """
+        let parsedCamErr = AndroidCompanionProtocol.parseRemoteCamCommandResponse(errCamJson)
+        #expect(parsedCamErr?.ok == false)
+        #expect(parsedCamErr?.errorCode == "fgs_start_blocked")
+        let fgsMsg = AndroidCompanionProtocol.localizedRemoteCamErrorMessage(errorCode: "fgs_start_blocked", fallbackError: "")
+        let rootMsg = AndroidCompanionProtocol.localizedRemoteCamErrorMessage(errorCode: "root_unavailable", fallbackError: "")
+        let lspMsg = AndroidCompanionProtocol.localizedRemoteCamErrorMessage(errorCode: "lsposed_inactive", fallbackError: "")
+        #expect(!fgsMsg.isEmpty && !rootMsg.isEmpty && !lspMsg.isEmpty)
+        #expect(fgsMsg != rootMsg && rootMsg != lspMsg)
+
+        // 4. Strict single-package NotificationListener, POST_NOTIFICATIONS, and battery whitelist parsers
         let unifiedOnlyListeners = "com.android.systemui/.NotificationListener:com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener"
-        let unifiedParsed = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: unifiedOnlyListeners)
-        #expect(unifiedParsed.unifiedGranted == true)
-        #expect(unifiedParsed.legacyCamGranted == false)
-        #expect(unifiedParsed.legacyGranted == false)
-
         let legacyCamOnlyListeners = "com.android.systemui/.NotificationListener:com.fengkaobanli.scrcpycam/com.scrcpy.remote.companion.CompanionNotificationListener"
-        let legacyCamParsed = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: legacyCamOnlyListeners)
-        #expect(legacyCamParsed.unifiedGranted == false)
-        #expect(legacyCamParsed.legacyCamGranted == true)
-        #expect(legacyCamParsed.legacyGranted == false)
-
         let legacyOnlyListeners = "com.android.systemui/.NotificationListener:com.scrcpy.remote.companion/.CompanionNotificationListener"
-        let legacyParsed = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: legacyOnlyListeners)
-        #expect(legacyParsed.unifiedGranted == false)
-        #expect(legacyParsed.legacyCamGranted == false)
-        #expect(legacyParsed.legacyGranted == true)
-
-        let emptyParsed = AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: "null\n")
-        #expect(emptyParsed.unifiedGranted == false)
-        #expect(emptyParsed.legacyCamGranted == false)
-        #expect(emptyParsed.legacyGranted == false)
+        #expect(AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: unifiedOnlyListeners) == true)
+        #expect(AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: legacyCamOnlyListeners) == false)
+        #expect(AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: legacyOnlyListeners) == false)
+        #expect(AndroidCompanionProtocol.parseNotificationListenerAccess(fromEnabledListenersOutput: "null\n") == false)
 
         let mergedOnce = AndroidCompanionProtocol.buildMergedEnabledListenersValue(
             existingOutput: "com.android.systemui/.NotificationListener\n",
             adding: AndroidCompanionProtocol.unifiedNotificationListenerComponent
         )
         #expect(mergedOnce == "com.android.systemui/.NotificationListener:com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener")
-        let mergedTwice = AndroidCompanionProtocol.buildMergedEnabledListenersValue(
-            existingOutput: mergedOnce,
-            adding: AndroidCompanionProtocol.unifiedNotificationListenerComponent
-        )
-        #expect(mergedTwice == mergedOnce)
+        #expect(AndroidCompanionProtocol.buildMergedEnabledListenersValue(existingOutput: mergedOnce, adding: AndroidCompanionProtocol.unifiedNotificationListenerComponent) == mergedOnce)
         #expect(AndroidCompanionProtocol.buildMergedEnabledListenersValue(existingOutput: "null", adding: AndroidCompanionProtocol.unifiedNotificationListenerComponent) == AndroidCompanionProtocol.unifiedNotificationListenerComponent)
 
-        // 4. Primary v1.2.0+ (`com.fengkaobanli.scrcpylink`, versionCode >= 3), clean install (zero residue)
-        let unifiedDumpV3 = "    versionCode=3 minSdk=26 targetSdk=35\n    versionName=1.2.0\n"
+        let dumpNotifGranted = "    versionCode=4 minSdk=26 targetSdk=35\n    versionName=1.2.1\n      android.permission.POST_NOTIFICATIONS: granted=true, flags=[ USER_SET ]\n"
+        let dumpNotifDenied = "    versionCode=4 minSdk=26 targetSdk=35\n    versionName=1.2.1\n      android.permission.POST_NOTIFICATIONS: granted=false\n"
+        #expect(AndroidCompanionProtocol.parsePostNotificationsGranted(fromDumpsysPackageOutput: dumpNotifGranted, sdkInt: 35) == true)
+        #expect(AndroidCompanionProtocol.parsePostNotificationsGranted(fromDumpsysPackageOutput: dumpNotifDenied, sdkInt: 35) == false)
+        #expect(AndroidCompanionProtocol.parsePostNotificationsGranted(fromDumpsysPackageOutput: "", sdkInt: 32) == true)
+
+        #expect(AndroidCompanionProtocol.parseBatteryWhitelistGranted(fromDeviceIdleWhitelistOutput: "user,com.fengkaobanli.scrcpylink,10345\n") == true)
+        #expect(AndroidCompanionProtocol.parseBatteryWhitelistGranted(fromDeviceIdleWhitelistOutput: "user,com.fengkaobanli.scrcpylink.other,10345\n") == false)
+        #expect(AndroidCompanionProtocol.parseBatteryWhitelistGranted(fromDeviceIdleWhitelistOutput: "") == false)
+
+        // 5. Primary v1.2.1 (`versionCode == 4`) ready state + expanded remote camera & permission telemetry
         let pongV3 = AndroidCompanionProtocol.PongInfo(protocolVersion: 3, brand: "OPPO", sdkInt: 35)
         let cleanUnifiedReport = AndroidEcosystemStatusReport.build(
             serial: "192.168.1.88:5555",
-            unifiedDumpsysOutput: unifiedDumpV3,
+            unifiedDumpsysOutput: dumpNotifGranted,
             legacyCamDumpsysOutput: "",
             legacyDumpsysOutput: "",
             enabledListenersOutput: unifiedOnlyListeners,
+            deviceIdleWhitelistOutput: "user,com.fengkaobanli.scrcpylink,10345\n",
             pong: pongV3,
+            remoteCamCommandStatus: parsedCamOk,
             camPortReachable: true
         )
         #expect(cleanUnifiedReport.isUnifiedApp == true)
+        #expect(cleanUnifiedReport.canLaunchCompanion == true)
+        #expect(cleanUnifiedReport.canControlRemoteCam == true)
         #expect(cleanUnifiedReport.needsUnifiedUpgrade == false)
         #expect(cleanUnifiedReport.installState == .unifiedReady)
-        #expect(cleanUnifiedReport.preferredLaunchTarget == .unified)
         #expect(cleanUnifiedReport.activePackageName == "com.fengkaobanli.scrcpylink")
         #expect(cleanUnifiedReport.hasLegacyResidue == false)
-        #expect(cleanUnifiedReport.hasLegacyCamResidue == false)
-        #expect(cleanUnifiedReport.hasLegacyStandaloneResidue == false)
-        #expect(cleanUnifiedReport.legacyResiduePackages.isEmpty)
-        #expect(cleanUnifiedReport.isUsingLegacyCompanionFallback == false)
         #expect(cleanUnifiedReport.notificationAccessGranted == true)
+        #expect(cleanUnifiedReport.postNotificationsGranted == true)
+        #expect(cleanUnifiedReport.batteryOptimizationIgnored == true)
         #expect(cleanUnifiedReport.companionService.isRunning == true)
-        #expect(cleanUnifiedReport.companionService.protocolVersion == 3)
-        #expect(cleanUnifiedReport.remoteCamService.isPortReachable == true)
+        #expect(cleanUnifiedReport.remoteCamService.isActive == true)
+        #expect(cleanUnifiedReport.remoteCamService.engine == "system_recam")
 
-        // 5. Legacy unified Scrcpy Cam v1.1.0 (versionCode == 2) only -> seamless Gen-2 compatibility mode
-        let legacyCamDumpV2 = "    versionCode=2 minSdk=26 targetSdk=35\n    versionName=1.1.0\n"
-        let legacyCamOnlyReport = AndroidEcosystemStatusReport.build(
+        // 6. Primary v1.2.0 (`versionCode == 3`) -> basic Companion works, prompts upgrade to v1.2.1 for Remote Cam CMD
+        let unifiedDumpV3 = "    versionCode=3 minSdk=26 targetSdk=35\n    versionName=1.2.0\n"
+        let v3UpgradeReport = AndroidEcosystemStatusReport.build(
             serial: "192.168.1.88:5555",
-            unifiedDumpsysOutput: "",
-            legacyCamDumpsysOutput: legacyCamDumpV2,
-            legacyDumpsysOutput: "",
-            enabledListenersOutput: legacyCamOnlyListeners,
+            unifiedDumpsysOutput: unifiedDumpV3,
+            enabledListenersOutput: unifiedOnlyListeners,
             pong: pongV3,
-            camPortReachable: true
-        )
-        #expect(legacyCamOnlyReport.isUnifiedApp == false)
-        #expect(legacyCamOnlyReport.needsUnifiedUpgrade == false)
-        #expect(legacyCamOnlyReport.installState == .legacyCamCompatibilityMode)
-        #expect(legacyCamOnlyReport.preferredLaunchTarget == .legacyCam)
-        #expect(legacyCamOnlyReport.activePackageName == "com.fengkaobanli.scrcpycam")
-        #expect(legacyCamOnlyReport.isUsingLegacyCompanionFallback == true)
-        #expect(legacyCamOnlyReport.hasRemoteCamCapableApp == true)
-        #expect(legacyCamOnlyReport.hasLegacyResidue == false)
-        #expect(legacyCamOnlyReport.notificationAccessGranted == true)
-
-        // 6. Outdated Scrcpy Cam v1.0.0 (versionCode == 1) -> prompts upgrade to v1.2.0+
-        let legacyCamDumpV1 = "    versionCode=1 minSdk=26 targetSdk=35\n    versionName=1.0.0\n"
-        let outdatedCamReport = AndroidEcosystemStatusReport.build(
-            serial: "192.168.1.88:5555",
-            unifiedDumpsysOutput: "",
-            legacyCamDumpsysOutput: legacyCamDumpV1,
-            legacyDumpsysOutput: "",
-            enabledListenersOutput: "",
-            pong: nil,
             camPortReachable: false
         )
-        #expect(outdatedCamReport.isUnifiedApp == false)
-        #expect(outdatedCamReport.needsUnifiedUpgrade == true)
-        #expect(outdatedCamReport.installState == .unifiedNeedsUpgrade)
-        #expect(outdatedCamReport.preferredLaunchTarget == .none)
-        #expect(outdatedCamReport.hasLegacyResidue == false)
+        #expect(v3UpgradeReport.isUnifiedApp == false)
+        #expect(v3UpgradeReport.canLaunchCompanion == true)
+        #expect(v3UpgradeReport.canControlRemoteCam == false)
+        #expect(v3UpgradeReport.needsUnifiedUpgrade == true)
+        #expect(v3UpgradeReport.installState == .unifiedNeedsUpgrade)
 
-        // 7. Deprecated standalone Companion only -> Gen-3 backward compatibility mode
+        // 7. Legacy packages alone are NOT used as runtime fallback; treated as notInstalled + legacy residue to uninstall
+        let legacyCamDumpV2 = "    versionCode=2 minSdk=26 targetSdk=35\n    versionName=1.1.0\n"
         let legacyDumpV3 = "    versionCode=3 minSdk=24 targetSdk=34\n    versionName=1.2.0\n"
         let legacyOnlyReport = AndroidEcosystemStatusReport.build(
             serial: "192.168.1.88:5555",
             unifiedDumpsysOutput: "",
-            legacyCamDumpsysOutput: "",
+            legacyCamDumpsysOutput: legacyCamDumpV2,
             legacyDumpsysOutput: legacyDumpV3,
-            enabledListenersOutput: legacyOnlyListeners,
-            pong: pongV3,
+            enabledListenersOutput: legacyCamOnlyListeners,
+            pong: nil,
             camPortReachable: false
         )
-        #expect(legacyOnlyReport.isUnifiedApp == false)
-        #expect(legacyOnlyReport.needsUnifiedUpgrade == false)
-        #expect(legacyOnlyReport.installState == .legacyCompatibilityMode)
-        #expect(legacyOnlyReport.isUsingLegacyCompanionFallback == true)
-        #expect(legacyOnlyReport.preferredLaunchTarget == .legacy)
-        #expect(legacyOnlyReport.activePackageName == "com.scrcpy.remote.companion")
-        #expect(legacyOnlyReport.hasLegacyResidue == false)
-        #expect(legacyOnlyReport.notificationAccessGranted == true)
-
-        // 8. Primary v1.2.0+ alongside legacy `com.fengkaobanli.scrcpycam` -> single residue warning + strict listener check
-        let singleCamResidueReport = AndroidEcosystemStatusReport.build(
-            serial: "192.168.1.88:5555",
-            unifiedDumpsysOutput: unifiedDumpV3,
-            legacyCamDumpsysOutput: legacyCamDumpV2,
-            legacyDumpsysOutput: "",
-            enabledListenersOutput: legacyCamOnlyListeners,
-            pong: pongV3,
-            camPortReachable: true
-        )
-        #expect(singleCamResidueReport.isUnifiedApp == true)
-        #expect(singleCamResidueReport.installState == .unifiedReady)
-        #expect(singleCamResidueReport.preferredLaunchTarget == .unified)
-        #expect(singleCamResidueReport.hasLegacyResidue == true)
-        #expect(singleCamResidueReport.hasLegacyCamResidue == true)
-        #expect(singleCamResidueReport.hasLegacyStandaloneResidue == false)
-        #expect(singleCamResidueReport.legacyResiduePackages.map(\.packageName) == ["com.fengkaobanli.scrcpycam"])
-        // Legacy notification permission must NOT mask missing primary permission!
-        #expect(singleCamResidueReport.notificationAccessGranted == false)
-
-        // 9. Primary v1.2.0+ alongside BOTH legacy packages -> dual residue list for one-tap batch uninstall
-        let dualResidueReport = AndroidEcosystemStatusReport.build(
-            serial: "192.168.1.88:5555",
-            unifiedDumpsysOutput: unifiedDumpV3,
-            legacyCamDumpsysOutput: legacyCamDumpV2,
-            legacyDumpsysOutput: legacyDumpV3,
-            enabledListenersOutput: unifiedOnlyListeners,
-            pong: pongV3,
-            camPortReachable: true
-        )
-        #expect(dualResidueReport.isUnifiedApp == true)
-        #expect(dualResidueReport.hasLegacyResidue == true)
-        #expect(dualResidueReport.hasLegacyCamResidue == true)
-        #expect(dualResidueReport.hasLegacyStandaloneResidue == true)
-        #expect(dualResidueReport.legacyResiduePackages.map(\.packageName) == [
+        #expect(legacyOnlyReport.installState == .notInstalled)
+        #expect(legacyOnlyReport.canLaunchCompanion == false)
+        #expect(legacyOnlyReport.canControlRemoteCam == false)
+        #expect(legacyOnlyReport.notificationAccessGranted == false)
+        #expect(legacyOnlyReport.hasLegacyResidue == true)
+        #expect(legacyOnlyReport.legacyResiduePackages.map(\.packageName) == [
             "com.fengkaobanli.scrcpycam",
             "com.scrcpy.remote.companion"
         ])
-        #expect(dualResidueReport.notificationAccessGranted == true)
 
-        // 10. LegacyCleanupResult state semantics
+        // 8. LegacyCleanupResult state semantics
         let fullClean = AndroidCompanionBridge.LegacyCleanupResult(
             removedPackages: ["com.fengkaobanli.scrcpycam", "com.scrcpy.remote.companion"],
             failedPackages: [],
@@ -1210,10 +1134,11 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("java.lang.IllegalStateException: ForegroundServiceStartNotAllowedException") == true)
         #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("Error: Activity class {com.fengkaobanli.scrcpylink/...} does not exist.") == true)
         #expect(AndroidCompanionProtocol.shellOutputIndicatesLaunchError("SecurityException: Permission Denial") == true)
+        #expect(AndroidCompanionProtocol.shellOutputIndicatesPermissionGrantError("SecurityException: Neither user 2000 nor current process has android.permission.GRANT_RUNTIME_PERMISSIONS") == true)
+        #expect(AndroidCompanionProtocol.shellOutputIndicatesPermissionGrantError("Added: com.fengkaobanli.scrcpylink") == false)
 
         // 2. Actionable failure summarization for Android 15/ColorOS FGS limits, missing components, and legacy residue
         let fgsSummary = AndroidCompanionProtocol.summarizeLaunchFailure(
-            target: .unified,
             shellOutputs: ["fgs: Error: Not allowed to start service: app is in background"],
             hasLegacyResidue: false
         )
@@ -1221,7 +1146,6 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(fgsSummary.technicalDetail.contains("app is in background"))
 
         let missingSummary = AndroidCompanionProtocol.summarizeLaunchFailure(
-            target: .unified,
             shellOutputs: ["act: Error: Activity class does not exist"],
             hasLegacyResidue: false
         )
@@ -1229,7 +1153,6 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(missingSummary.technicalDetail.contains("does not exist"))
 
         let residueSummary = AndroidCompanionProtocol.summarizeLaunchFailure(
-            target: .unified,
             shellOutputs: ["fgs: Starting service: Intent { ... }"],
             hasLegacyResidue: true
         )
