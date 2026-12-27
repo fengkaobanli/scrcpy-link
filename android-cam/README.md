@@ -49,3 +49,9 @@ CI workflow `.github/workflows/build-android-apk.yml` outputs:
 - `dist/scrcpy-link-companion-debug.apk`
 - `dist/scrcpy-link-companion-release.apk`
 - Artifact name: `scrcpy-link-companion-apk`
+
+## Related Engineering Docs
+
+- Full Android development guide & dual-engine architecture: [docs/android-guide.md](../docs/android-guide.md)
+- Companion socket v3 protocol contract: [docs/companion-protocol.md](../docs/companion-protocol.md)
+- Remote camera & haptic protocol (`SCAM v1` / `SCMC v1`): [docs/remote-camera-protocol.md](../docs/remote-camera-protocol.md)

@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史归档文档**：本文记录了上游 `wsvn53/scrcpy-mobile` 从 `scrcpy v3.3.4 → v4.0` 与 `SDL2 → SDL3` 迁移时的历史基线与技术笔记，保留作 `porting/` 底层移植参考。当前 `scrcpy-link` 的最新工程规范、架构索引与构建指引请查阅 [AGENTS.md](../../AGENTS.md)、[docs/architecture.md](../architecture.md) 与 [docs/ios-guide.md](../ios-guide.md)。
+
 # scrcpy v3.3.4 → v4.0 升级基线
 
 ## 范围
@@ -12,7 +15,7 @@
 - **server**：modified 28，added 7，removed 2，renamed 11
 - **app**：modified 71，added 10，removed 4
 
-完整 raw 表：`docs/upgrade-v4-files.tsv`（每行 `status<TAB>+<TAB>-<TAB>path`）。
+完整 raw 表：[upgrade-v4-files.tsv](upgrade-v4-files.tsv)（每行 `status<TAB>+<TAB>-<TAB>path`）。
 
 ## 结构性变化（added / removed / renamed）
 
@@ -204,7 +207,7 @@
 - pbxproj 链接 flag：`-lSDL2` → `-lSDL3`。
 - 顺手修了一处旧代码 bug：`if (!sdlRenderer)` 实际应是 `if (!*sdlRenderer)`（`sdlRenderer` 是 `SDL_Renderer **`）。
 
-无法在本环境跑 xcodebuild（项目 CLAUDE.md 规定），等用户实测构建。
+无法在当年旧环境跑 xcodebuild（参见当前工程规范 [AGENTS.md](../../AGENTS.md)），等用户实测构建。
 
 ### 其余 porting 文件适配（Phase 3.3）
 

@@ -9,8 +9,6 @@ LatencyTest/
 ├── README.md                      # 本文件 - 总体介绍
 ├── TCPLatencyTester.h             # TCPLatencyTester 类头文件
 ├── TCPLatencyTester.m             # TCPLatencyTester 类实现
-├── TCPLatencyTester_README.md     # TCPLatencyTester 详细文档
-├── TCPLatencyTester_Example.m     # TCPLatencyTester 使用示例
 ├── ADBLatencyTester.h             # ADBLatencyTester 类头文件
 ├── ADBLatencyTester.m             # ADBLatencyTester 类实现
 ├── tcp-latency-tester-cli.m       # TCP延时测试命令行工具源码

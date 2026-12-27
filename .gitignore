@@ -61,3 +61,10 @@ build
 
 .claude
 .DS_Store
+
+# Local signing / private developer files (never commit to public repo)
+resign/
+*.keystore
+*.jks
+AGENTS.local.md
+CLAUDE.local.md

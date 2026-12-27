@@ -190,7 +190,8 @@ python3 scripts/generate_app_icons.py --bg-color '#0F172A'
   cd android-cam
   ./gradlew testDebugUnitTest assembleDebug assembleRelease
   ```
-- **Protocol Documentation**: Full `SCAM v1` video framing and `SCMC v1` bidirectional control / haptic event spec is documented in [docs/remote-camera-protocol.md](docs/remote-camera-protocol.md).
+- **Engineering Docs & Contributing**: See [docs/architecture.md](docs/architecture.md) for the system architecture map and [CONTRIBUTING.md](CONTRIBUTING.md) for local setup & PR checks (AI engineering index: [AGENTS.md](AGENTS.md)).
+- **Protocol Specifications**: Full `SCAM v1` / `SCMC v1` (including `EVT_HAPTIC`) spec in [docs/remote-camera-protocol.md](docs/remote-camera-protocol.md); Android Companion `localabstract:scrcpy_companion` v3 contract in [docs/companion-protocol.md](docs/companion-protocol.md).
 
 ---
 

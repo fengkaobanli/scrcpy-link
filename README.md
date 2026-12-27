@@ -190,7 +190,8 @@ python3 scripts/generate_app_icons.py --bg-color '#0F172A'
   cd android-cam
   ./gradlew testDebugUnitTest assembleDebug assembleRelease
   ```
-- **协议规范**：`SCAM v1` 视频帧与 `SCMC v1` 双向控制/震动协议完整定义见 [docs/remote-camera-protocol.md](docs/remote-camera-protocol.md)。
+- **开发文档与贡献指南**：全局架构见 [docs/architecture.md](docs/architecture.md)，参与开发与本地自检见 [CONTRIBUTING.md](CONTRIBUTING.md)（AI 工程索引见 [AGENTS.md](AGENTS.md)）。
+- **协议规范**：`SCAM v1` / `SCMC v1`（含 `EVT_HAPTIC` 震动同步）见 [docs/remote-camera-protocol.md](docs/remote-camera-protocol.md)；伴生端 `localabstract:scrcpy_companion` v3 协议见 [docs/companion-protocol.md](docs/companion-protocol.md)。
 
 ---
 
