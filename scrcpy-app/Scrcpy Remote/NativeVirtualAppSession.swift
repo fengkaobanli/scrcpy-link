@@ -920,6 +920,7 @@ private struct VirtualDisplayCompatSnapshot: Sendable {
     let flexDisplay: Bool
     let ignoreVideoEncoderConstraints: Bool
     let vdDestroyContent: Bool
+    let hideAndroidSoftKeyboard: Bool
 }
 
 public enum VirtualStreamTelemetryFormatter {
@@ -1453,7 +1454,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             vdDesktopMode: compatDecision.sendDesktopMode,
             flexDisplay: prefs.vdFlexDisplayEnabled,
             ignoreVideoEncoderConstraints: prefs.vdIgnoreEncoderConstraints,
-            vdDestroyContent: prefs.vdDestroyContentOnClose
+            vdDestroyContent: prefs.vdDestroyContentOnClose,
+            hideAndroidSoftKeyboard: prefs.hideAndroidSoftKeyboard
         )
 
         Task {
@@ -1663,6 +1665,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             vdDestroyContent: compat.vdDestroyContent,
             vdSystemDecorations: compat.vdSystemDecorations,
             vdDesktopMode: compat.vdDesktopMode,
+            displayImePolicy: compat.hideAndroidSoftKeyboard ? .hide : .local,
             flexDisplay: compat.flexDisplay,
             ignoreVideoEncoderConstraints: compat.ignoreVideoEncoderConstraints,
             vdName: "scrcpy_\(hexSCID)",
@@ -1874,7 +1877,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                         if len > 0 && len <= 262_144 {
                             let textData = try socket.readExact(len)
                             let text = String(decoding: textData, as: UTF8.self)
-                            if !text.isEmpty {
+                            if !text.isEmpty,
+                               VirtualAppClipboardCoordinator.shared.shouldApplyInboundAndroidClipboard(text: text) {
                                 DispatchQueue.main.async {
                                     UIPasteboard.general.string = text
                                 }
@@ -2723,8 +2727,19 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
     }
 
+    public var currentVirtualDisplayNumericId: Int? {
+        guard let raw = virtualDisplayId,
+              VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(raw),
+              let numeric = Int(raw.filter(\.isNumber)),
+              numeric > 0 else {
+            return nil
+        }
+        return numeric
+    }
+
     public func pasteText(_ text: String) {
         guard !text.isEmpty else { return }
+        VirtualAppClipboardCoordinator.shared.recordDirectPasteEcho(text: text)
         let seq = UInt64(Date().timeIntervalSince1970 * 1000)
         enqueueControlData(ScrcpyV4ControlMessageEncoder.setClipboard(sequence: seq, text: text, paste: true))
     }

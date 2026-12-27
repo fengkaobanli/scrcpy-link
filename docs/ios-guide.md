@@ -79,8 +79,12 @@
 
 ## 5. 原生多窗口虚拟屏、共享音频与解锁小窗
 
-- **引擎文件**：`VirtualDisplayEngine.swift`、`NativeScrcpyProtocol.swift`、`NativeVirtualAppSession.swift`、`NativeVirtualAppDisplayView.swift`、`NativeVirtualAppWindowView.swift`、`MultiWindowSceneCoordinator.swift`、`MultiWindowPreferences.swift`、`DesktopModeGuideSheet.swift`。
+- **引擎文件**：`VirtualDisplayEngine.swift`、`NativeScrcpyProtocol.swift`、`NativeVirtualAppSession.swift`、`NativeVirtualAppDisplayView.swift`、`NativeVirtualAppWindowView.swift`、`MultiWindowSceneCoordinator.swift`、`MultiWindowPreferences.swift`、`DesktopModeGuideSheet.swift`、`AndroidInputFocusProbe.swift`、`VirtualAppDirectKeyboardProxy.swift`、`VirtualAppClipboardCoordinator.swift`。
 - **首开视口与 DPI**：`VirtualDisplayEngine` 根据实际视口物理尺寸（区分 iPhone 与 iPad 分屏/Stage Manager）计算点对点宽高与合理 DPI，避免首开黑边。
+- **多窗口本机软键盘中文直输与焦点自动唤起**：
+  - **按虚拟屏隐藏安卓软键盘**：多窗口默认携带 `display_ime_policy=hide`（Android 12+），仅隐藏对应虚拟屏内的安卓软键盘而零影响手机主屏，用户可在设置中切换回 `display_ime_policy=local`；全部按键与文本注入严格走按 `virtualDisplayId` 隔离的 `INJECT_KEYCODE` / `INJECT_TEXT` / `SET_CLIPBOARD(paste=true)`（不引入 UHID，彻底规避多窗串窗与全局隐藏主屏软键盘）。
+  - **无锁单击脉冲焦点探测**：`AndroidInputFocusProbe` 在单指短按单击后经无锁 `ADBPOSIXSocket`（1.0s 硬超时 fail-open）读取裁剪版 `dumpsys input_method`，严格校验 `displayId == virtualDisplayId` 并以 `mCurEditorInfo`/`mCurAttribute` 的 `inputType != 0` 判定编辑态（无视 `mInputShown=false`），同时识别密码框与数字/电话键盘；解锁小窗（`display_id=0`）严格隔离关闭。
+  - **中文直输代理与剪贴板回声屏蔽**：`VirtualAppDirectKeyboardProxyView` 封装隐藏 `UITextView` 与超薄顶部工具条（Esc / Tab / 粘贴 / 拼音组合胶囊 / 收起，带离屏 `window != nil` 防 `NSISEngine` 崩溃守卫），通过 `markedTextRange` 门控拼音/五笔/手写/语音组合态、零宽哨兵 `\u{200B}` 防空退格单发 `KEYCODE_DEL`；`VirtualAppClipboardCoordinator` 在 1.2s 内屏蔽多窗口剪贴板回声并对并发安卓复制去重；悬浮栏 `.textInput` 短按一键切换直连软键盘、长按打开多行草稿弹窗。
 - **多应用设备级共享音频**：`NativeVirtualAppAudioPlayer.swift` 在同设备多窗口间共享单一低延迟音频通道，优先 `playback` 采集、受限自动降级 `output`，支持按需开启“手机同时出声”。
 - **解锁小窗手势红线**：
   - `DeviceUnlockMiniWindow.swift` 与 `DeviceAppLauncherView.swift` **禁止使用 SwiftUI `.sheet`**（iPadOS form-sheet 会劫持触控拖拽导致解锁卡片随手指移动）；

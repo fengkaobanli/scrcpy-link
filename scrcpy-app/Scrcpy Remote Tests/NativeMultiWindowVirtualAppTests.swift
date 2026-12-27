@@ -71,7 +71,7 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(cmd.contains("tunnel_forward=true"))
         #expect(cmd.contains("new_display=1120x1488/220"))
         #expect(cmd.contains("flex_display=true"))
-        #expect(cmd.contains("display_ime_policy=local"))
+        #expect(cmd.contains("display_ime_policy=hide"))
         #expect(cmd.contains("vd_destroy_content=false"))
         #expect(cmd.contains("vd_system_decorations=false"))
         #expect(!cmd.contains("vd_desktop_mode=true"))
@@ -2781,5 +2781,230 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(matched.count == 1)
         #expect(matched.first?.formattedSerial == "192.168.1.199:5555")
         #expect(matched.first?.source == .mdnsTLS)
+    }
+
+    // MARK: - 14. Multi-Window Direct Keyboard, Focus Probe & Clipboard Echo Suppression
+
+    @Test func serverCommandBuilder_supportsHideAndLocalDisplayImePolicies() {
+        let spec = VirtualDisplaySpec(width: 1080, height: 1440, dpi: 220)
+
+        let defaultHide = ScrcpyV4ServerLaunchConfig(scid: 0x0000_0101, displaySpec: spec)
+        #expect(defaultHide.displayImePolicy == .hide)
+        #expect(defaultHide.buildShellCommand().contains("display_ime_policy=hide"))
+
+        let explicitLocal = ScrcpyV4ServerLaunchConfig(
+            scid: 0x0000_0102,
+            displaySpec: spec,
+            displayImePolicy: .local
+        )
+        #expect(explicitLocal.displayImePolicy == .local)
+        #expect(explicitLocal.buildShellCommand().contains("display_ime_policy=local"))
+    }
+
+    @Test func inputFocusProbe_parsesCrossROMOutputsAndEnforcesDisplayIsolation() {
+        // 1. AOSP / Android 15 with display_ime_policy=hide (mInputShown=false, inputType!=0 on display 7)
+        let aospHiddenEditable = """
+          mCurDisplayId=7
+          mCurFocusedWindow=Window{3a1b9c u0 com.tencent.mm/.ui.LauncherUI}
+          mCurFocusedWindowClient=ClientState{1122334 uid=10234 pid=9182 displayId=7}
+          mCurEditorInfo=EditorInfo{inputType=0x20001 imeOptions=0x40000004 packageName=com.tencent.mm}
+          mInputShown=false
+          mImeHiddenByDisplayPolicy=true
+        """
+        let r1 = AndroidInputFocusProbe.parseFocusResult(fromDumpsysOutput: aospHiddenEditable, expectedDisplayId: 7)
+        #expect(
+            r1 == .focusedEditable(
+                AndroidInputFocusState(
+                    isEditing: true,
+                    displayId: 7,
+                    inputType: 0x20001,
+                    isPassword: false,
+                    keyboardKind: .standard,
+                    isInputShown: false,
+                    isHiddenByDisplayPolicy: true
+                )
+            )
+        )
+
+        // Same dump queried from sibling window display 9 MUST NOT trigger popup!
+        let r1Other = AndroidInputFocusProbe.parseFocusResult(fromDumpsysOutput: aospHiddenEditable, expectedDisplayId: 9)
+        #expect(r1Other == .otherDisplay(displayId: 7))
+
+        // 2. HyperOS / Android 16 multi-user UserData dump with numeric password field on display 12
+        let hyperOSPassword = """
+          mCurClient=ClientState{aaa uid=1000 pid=2001 displayId=0}
+          mCurFocusedWindow=null
+          mCurEditorInfo=EditorInfo{inputType=0x0}
+          mInputShown=false
+          mCurClient=ClientState{bbb uid=10301 pid=8844 displayId=12}
+          mCurFocusedWindow=Window{99ff u0 com.eg.android.AlipayGphone/.PayActivity}
+          mCurEditorInfo=EditorInfo{inputType=0x12 packageName=com.eg.android.AlipayGphone}
+          mInputShown=false
+          mImeHiddenByDisplayPolicy=true
+        """
+        let r2 = AndroidInputFocusProbe.parseFocusResult(fromDumpsysOutput: hyperOSPassword, expectedDisplayId: 12)
+        if case .focusedEditable(let state) = r2 {
+            #expect(state.displayId == 12)
+            #expect(state.isPassword == true)
+            #expect(state.keyboardKind == .number)
+        } else {
+            Issue.record("Expected focusedEditable for numeric password field, got \(r2)")
+        }
+
+        // 3. ColorOS / legacy `mCurAttribute` with web password (0xe1) and phone pad (0x3)
+        let colorOSWebPassword = """
+          mCurFocusedWindowClient=ClientState{7788 displayId=5}
+          mCurAttribute=EditorInfo{inputType=0xe1}
+          mInputShown=false
+        """
+        let r3 = AndroidInputFocusProbe.parseFocusResult(fromDumpsysOutput: colorOSWebPassword, expectedDisplayId: 5)
+        if case .focusedEditable(let state) = r3 {
+            #expect(state.isPassword == true)
+            #expect(state.keyboardKind == .standard)
+        } else {
+            Issue.record("Expected focusedEditable for web password, got \(r3)")
+        }
+
+        let phoneInput = """
+          mCurDisplayId=6
+          mCurEditorInfo=EditorInfo{inputType=3}
+          mInputShown=false
+        """
+        let r4 = AndroidInputFocusProbe.parseFocusResult(fromDumpsysOutput: phoneInput, expectedDisplayId: 6)
+        if case .focusedEditable(let state) = r4 {
+            #expect(state.isPassword == false)
+            #expect(state.keyboardKind == .phone)
+        } else {
+            Issue.record("Expected focusedEditable for phone input, got \(r4)")
+        }
+
+        // 4. Non-editable tap on same virtual display -> focusedNonEditable (allows auto-dismiss)
+        let nonEditable = """
+          mCurDisplayId=7
+          mCurFocusedWindow=Window{4455 u0 com.tencent.mm/.ui.LauncherUI}
+          mCurEditorInfo=EditorInfo{inputType=0x0}
+          mInputShown=false
+        """
+        #expect(AndroidInputFocusProbe.parseFocusResult(fromDumpsysOutput: nonEditable, expectedDisplayId: 7) == .focusedNonEditable(displayId: 7))
+
+        // 5. Empty or Display 0 invalid expectedDisplayId -> unknown (unlock mini-window guard)
+        #expect(AndroidInputFocusProbe.parseFocusResult(fromDumpsysOutput: "", expectedDisplayId: 7) == .unknown)
+        #expect(AndroidInputFocusProbe.parseFocusResult(fromDumpsysOutput: aospHiddenEditable, expectedDisplayId: 0) == .unknown)
+    }
+
+    @Test @MainActor func directKeyboardProxy_gatesMarkedTextHandlesSentinelBackspaceAndRoutesUnicode() {
+        // 1. Pure router checks: ASCII -> INJECT_TEXT, CJK/Emoji -> SET_CLIPBOARD(paste: true), Enter -> KEYCODE_ENTER
+        #expect(VirtualAppDirectKeyboardRouter.routeCommittedText("\u{200B}Hello 123!") == [.injectASCII("Hello 123!")])
+        #expect(VirtualAppDirectKeyboardRouter.routeCommittedText("\u{200B}你好世界") == [.pasteUnicode("你好世界")])
+        #expect(VirtualAppDirectKeyboardRouter.routeCommittedText("\u{200B}\n") == [.tapKeycode(AndroidKeycode.enter.rawValue)])
+        #expect(
+            VirtualAppDirectKeyboardRouter.routeCommittedText("发送消息\n")
+                == [.pasteUnicode("发送消息"), .tapKeycode(AndroidKeycode.enter.rawValue)]
+        )
+        #expect(VirtualAppDirectKeyboardRouter.routeCommittedText("\u{200B}") == [])
+
+        // 2. Proxy sentinel Backspace emits exactly ONE KEYCODE_DEL without double-firing
+        let proxy = VirtualAppDirectKeyboardProxyView(frame: CGRect(x: 0, y: 0, width: 2, height: 2), textContainer: nil)
+        var emitted: [VirtualAppDirectKeyboardAction] = []
+        var markedHistory: [String?] = []
+        proxy.onEmitAction = { emitted.append($0) }
+        proxy.onMarkedTextChanged = { markedHistory.append($0) }
+
+        proxy.deleteBackward()
+        #expect(emitted == [.tapKeycode(AndroidKeycode.del.rawValue)])
+        #expect(proxy.text == VirtualAppDirectKeyboardRouter.sentinel)
+
+        // 3. Marked text (Pinyin composition) MUST NOT emit raw letters to Android
+        emitted.removeAll()
+        proxy.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        proxy.textViewDidChange(proxy)
+        #expect(emitted.isEmpty)
+        #expect(markedHistory.last == "nihao")
+
+        // Backspace during composition deletes local Pinyin only, zero KEYCODE_DEL sent
+        proxy.deleteBackward()
+        #expect(emitted.isEmpty)
+
+        // Committing CJK clears markedText and emits pasteUnicode once
+        proxy.unmarkText()
+        proxy.text = VirtualAppDirectKeyboardRouter.sentinel + "你好"
+        proxy.textViewDidChange(proxy)
+        #expect(emitted == [.pasteUnicode("你好")])
+        #expect(proxy.text == VirtualAppDirectKeyboardRouter.sentinel)
+
+        // 4. Focus state adapts keyboard traits & off-window deactivateSafely never crashes
+        proxy.applyFocusState(
+            AndroidInputFocusState(
+                isEditing: true,
+                displayId: 7,
+                inputType: 0x12,
+                isPassword: true,
+                keyboardKind: .number,
+                isInputShown: false,
+                isHiddenByDisplayPolicy: true
+            )
+        )
+        #expect(proxy.keyboardType == .numberPad)
+        #expect(proxy.autocorrectionType == .no)
+        proxy.deactivateSafely()
+        #expect(proxy.text == VirtualAppDirectKeyboardRouter.sentinel)
+    }
+
+    @Test func clipboardCoordinator_suppressesDirectPasteEchoAndDeduplicatesMultiWindowInbound() {
+        var now: TimeInterval = 100.0
+        let coord = VirtualAppClipboardCoordinator(
+            echoSuppressionWindow: 1.2,
+            inboundDedupWindow: 1.5,
+            nowProvider: { now }
+        )
+
+        // Direct Chinese paste registers echo suppression
+        coord.recordDirectPasteEcho(text: "测试中文直输")
+
+        // Echo within 1.2s from sibling virtual window is suppressed
+        now = 100.8
+        #expect(coord.shouldApplyInboundAndroidClipboard(text: "测试中文直输") == false)
+
+        // Genuine different copy on Android passes through once, then dedups duplicate sibling broadcasts
+        #expect(coord.shouldApplyInboundAndroidClipboard(text: "Android copied text") == true)
+        now = 101.0
+        #expect(coord.shouldApplyInboundAndroidClipboard(text: "Android copied text") == false)
+
+        // After echo window (> 1.2s), copying the same string explicitly on Android is allowed again
+        now = 102.5
+        #expect(coord.shouldApplyInboundAndroidClipboard(text: "测试中文直输") == true)
+    }
+
+    @Test func multiWindowPreferences_keyboardDefaultsAndTextInputPrimaryMigration() {
+        let suiteName = "test.multiwindow.keyboard.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Fresh defaults
+        let fresh = MultiWindowPreferencesStore(userDefaults: defaults)
+        #expect(fresh.hideAndroidSoftKeyboard == true)
+        #expect(fresh.autoShowLocalKeyboard == true)
+        #expect(fresh.primaryFloatingControls.contains(.textInput))
+        #expect(FloatingControlItem.textInput.supportsLongPress == true)
+
+        fresh.hideAndroidSoftKeyboard = false
+        fresh.autoShowLocalKeyboard = false
+        let reloaded = MultiWindowPreferencesStore(userDefaults: defaults)
+        #expect(reloaded.hideAndroidSoftKeyboard == false)
+        #expect(reloaded.autoShowLocalKeyboard == false)
+
+        // Legacy persisted primary bar without `.textInput` migrates once cleanly
+        let legacySuite = "test.multiwindow.keyboard.legacy.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set(["back", "home", "recents", "rotate"], forKey: "settings.multiwindow.floating.primary_items")
+
+        let migrated = MultiWindowPreferencesStore(userDefaults: legacyDefaults)
+        #expect(migrated.primaryFloatingControls.contains(.textInput))
+
+        // User can still customize `.textInput` back to Level 2 without it being forced back
+        migrated.setPrimary(.textInput, enabled: false)
+        let afterUserRemoval = MultiWindowPreferencesStore(userDefaults: legacyDefaults)
+        #expect(!afterUserRemoval.primaryFloatingControls.contains(.textInput))
     }
 }

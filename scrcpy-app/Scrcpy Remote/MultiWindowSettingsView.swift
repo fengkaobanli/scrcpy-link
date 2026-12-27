@@ -184,6 +184,34 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 )
             }
 
+            // MARK: - Multi-Window Keyboard & Input
+            Section(
+                header: Text(NSLocalizedString("Multi-Window Keyboard & Input", comment: "Multi-window keyboard section header")),
+                footer: Text(NSLocalizedString("Use your iPad or iPhone system keyboard (including Chinese Pinyin, handwriting, and dictation) directly inside virtual windows. Changing the Android soft keyboard policy takes effect on newly opened or reconnected windows.", comment: "Multi-window keyboard section footer"))
+            ) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        NSLocalizedString("Hide Android Soft Keyboard in Virtual Windows", comment: "Hide Android soft keyboard toggle"),
+                        isOn: $prefs.hideAndroidSoftKeyboard
+                    )
+                    Text(NSLocalizedString("Uses display_ime_policy=hide (Android 12+) to suppress Android's on-screen keyboard only inside virtual windows without affecting your phone's main screen. Turn off to fall back to display_ime_policy=local.", comment: "Hide Android soft keyboard explanation"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        NSLocalizedString("Auto-Show Local Keyboard on Input Focus", comment: "Auto show local keyboard toggle"),
+                        isOn: $prefs.autoShowLocalKeyboard
+                    )
+                    Text(NSLocalizedString("Automatically raises your iPad/iPhone keyboard when tapping an Android text field inside a virtual window and dismisses it when tapping away. You can always tap the keyboard button in the floating bar to toggle manually, or long-press it for the multi-line text composer.", comment: "Auto show local keyboard explanation"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             // MARK: - Virtual Display Compatibility (scrcpy v5.2)
             Section(
                 header: Text(NSLocalizedString("Virtual Display Compatibility (v5.2)", comment: "VD compat section header")),

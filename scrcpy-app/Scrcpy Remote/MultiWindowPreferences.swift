@@ -200,6 +200,7 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
         .back,
         .home,
         .recents,
+        .textInput,
         .rotate,
         .dpi,
         .audio
@@ -271,7 +272,7 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
 
     public var supportsLongPress: Bool {
         switch self {
-        case .volumeUp, .volumeDown, .power:
+        case .volumeUp, .volumeDown, .power, .textInput:
             return true
         default:
             return false
@@ -311,6 +312,9 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         static let autoEnableMultiWindowAudio = "settings.multiwindow.audio.auto_enable"
         static let multiWindowAudioDuplicateToPhone = "settings.multiwindow.audio.duplicate_to_phone"
         static let checkDeviceUnlockBeforeLaunch = "settings.multiwindow.unlock.check_before_launch"
+        static let hideAndroidSoftKeyboard = "settings.multiwindow.keyboard.hide_android_ime"
+        static let autoShowLocalKeyboard = "settings.multiwindow.keyboard.auto_show_local"
+        static let didMigrateTextInputPrimary = "settings.multiwindow.floating.migrated_text_input_primary_v1"
     }
 
     private let defaults: UserDefaults
@@ -445,6 +449,18 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         didSet { defaults.set(checkDeviceUnlockBeforeLaunch, forKey: Keys.checkDeviceUnlockBeforeLaunch) }
     }
 
+    /// Hide Android's own soft keyboard inside virtual displays (`display_ime_policy=hide`, Android 12+)
+    /// so iPad/iPhone direct keyboard input does not collide with the remote IME. Phone main display is unaffected.
+    @Published public var hideAndroidSoftKeyboard: Bool {
+        didSet { defaults.set(hideAndroidSoftKeyboard, forKey: Keys.hideAndroidSoftKeyboard) }
+    }
+
+    /// Automatically summon/dismiss the local iPad/iPhone software keyboard when tapping into or out of
+    /// editable Android input fields inside a virtual window.
+    @Published public var autoShowLocalKeyboard: Bool {
+        didSet { defaults.set(autoShowLocalKeyboard, forKey: Keys.autoShowLocalKeyboard) }
+    }
+
     public var secondaryFloatingControls: [FloatingControlItem] {
         let primarySet = Set(primaryFloatingControls)
         return FloatingControlItem.allCases.filter { !primarySet.contains($0) }
@@ -511,9 +527,20 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         }
 
         if let rawItems = userDefaults.stringArray(forKey: Keys.floatingPrimaryItems) {
-            let decoded = Self.sanitizedPrimaryItems(from: rawItems)
-            self.primaryFloatingControls = decoded.isEmpty ? FloatingControlItem.defaultPrimaryItems : decoded
+            var decoded = Self.sanitizedPrimaryItems(from: rawItems)
+            if decoded.isEmpty {
+                decoded = FloatingControlItem.defaultPrimaryItems
+            } else if !userDefaults.bool(forKey: Keys.didMigrateTextInputPrimary) {
+                if !decoded.contains(.textInput) {
+                    let insertIndex = min(3, decoded.count)
+                    decoded.insert(.textInput, at: insertIndex)
+                    userDefaults.set(decoded.map(\.rawValue), forKey: Keys.floatingPrimaryItems)
+                }
+                userDefaults.set(true, forKey: Keys.didMigrateTextInputPrimary)
+            }
+            self.primaryFloatingControls = decoded
         } else {
+            userDefaults.set(true, forKey: Keys.didMigrateTextInputPrimary)
             self.primaryFloatingControls = FloatingControlItem.defaultPrimaryItems
         }
 
@@ -561,6 +588,12 @@ public final class MultiWindowPreferencesStore: ObservableObject {
             : false
         self.checkDeviceUnlockBeforeLaunch = userDefaults.object(forKey: Keys.checkDeviceUnlockBeforeLaunch) != nil
             ? userDefaults.bool(forKey: Keys.checkDeviceUnlockBeforeLaunch)
+            : true
+        self.hideAndroidSoftKeyboard = userDefaults.object(forKey: Keys.hideAndroidSoftKeyboard) != nil
+            ? userDefaults.bool(forKey: Keys.hideAndroidSoftKeyboard)
+            : true
+        self.autoShowLocalKeyboard = userDefaults.object(forKey: Keys.autoShowLocalKeyboard) != nil
+            ? userDefaults.bool(forKey: Keys.autoShowLocalKeyboard)
             : true
     }
 

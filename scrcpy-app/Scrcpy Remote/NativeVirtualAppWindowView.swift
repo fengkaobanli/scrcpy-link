@@ -112,6 +112,10 @@ public struct NativeVirtualAppWindowView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var hostWindow: UIWindow?
+    @State private var displaySurfaceBox = WeakDisplaySurfaceBox()
+    @State private var isDirectKeyboardActive: Bool = false
+    @State private var focusProbeGeneration: UInt64 = 0
+    @State private var focusProbeTask: Task<Void, Never>? = nil
     @State private var showTextInputSheet: Bool = false
     @State private var pendingInputText: String = ""
     @State private var showAppSwitcherSheet: Bool = false
@@ -191,8 +195,19 @@ public struct NativeVirtualAppWindowView: View {
                             session.attachHostWindow(window)
                         }
                     },
+                    onResolveDisplayView: { view in
+                        displaySurfaceBox.view = view
+                    },
                     onViewportBoundsChanged: { measuredSize, measuredScale in
                         handleMeasuredDisplayViewport(size: measuredSize, scale: measuredScale)
+                    },
+                    onDirectKeyboardActiveChanged: { active in
+                        if isDirectKeyboardActive != active {
+                            isDirectKeyboardActive = active
+                        }
+                    },
+                    onDirectSingleTapEnded: {
+                        scheduleAutoFocusKeyboardProbe()
                     }
                 )
                 .ignoresSafeArea()
@@ -303,6 +318,7 @@ public struct NativeVirtualAppWindowView: View {
                 skipLockCheckHintWorkItem = nil
                 preLaunchCheckTask?.cancel()
                 preLaunchCheckTask = nil
+                cancelFocusProbeAndDismissKeyboard()
                 initialViewportCoordinator.cancelPending()
                 // Dedicated iPadOS window scenes are deterministically torn down by close button,
                 // ActiveVirtualWindowsSheet, or `UIScene.didDisconnectNotification` — never prematurely
@@ -311,10 +327,16 @@ public struct NativeVirtualAppWindowView: View {
                     session.stop()
                 }
             }
+            .onChange(of: session.state) { newState in
+                if !newState.isStreaming {
+                    cancelFocusProbeAndDismissKeyboard()
+                }
+            }
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
                     session.handleSceneBecameActive()
                 } else if newPhase == .background {
+                    cancelFocusProbeAndDismissKeyboard()
                     session.handleSceneEnteredBackground()
                 }
             }
@@ -679,6 +701,7 @@ public struct NativeVirtualAppWindowView: View {
     private func isControlHighlighted(_ item: FloatingControlItem) -> Bool {
         if item == .autoFit { return session.isAutoResizeEnabled }
         if item == .audio { return session.audioState.isActive }
+        if item == .textInput { return isDirectKeyboardActive }
         return false
     }
 
@@ -852,7 +875,12 @@ public struct NativeVirtualAppWindowView: View {
             }
         case .textInput:
             collapseFloatingMenu()
-            showTextInputSheet = true
+            if longPress {
+                cancelFocusProbeAndDismissKeyboard()
+                showTextInputSheet = true
+            } else {
+                toggleDirectKeyboard()
+            }
         case .pasteClipboard:
             if let clip = UIPasteboard.general.string, !clip.isEmpty {
                 session.pasteText(clip)
@@ -1309,10 +1337,99 @@ public struct NativeVirtualAppWindowView: View {
         }
     }
 
+    // MARK: - Direct Software Keyboard & Lock-Free Input Focus Probe
+
+    private final class WeakDisplaySurfaceBox {
+        weak var view: NativeVirtualAppDisplayUIView?
+    }
+
+    private func toggleDirectKeyboard() {
+        focusProbeGeneration &+= 1
+        focusProbeTask?.cancel()
+        focusProbeTask = nil
+        let targetActive = !isDirectKeyboardActive
+        displaySurfaceBox.view?.setDirectKeyboardActive(targetActive)
+    }
+
+    private func cancelFocusProbeAndDismissKeyboard() {
+        focusProbeGeneration &+= 1
+        focusProbeTask?.cancel()
+        focusProbeTask = nil
+        displaySurfaceBox.view?.setDirectKeyboardActive(false)
+        if isDirectKeyboardActive {
+            isDirectKeyboardActive = false
+        }
+    }
+
+    private func scheduleAutoFocusKeyboardProbe() {
+        guard prefs.autoShowLocalKeyboard,
+              session.state.isStreaming,
+              !isMenuExpanded,
+              !showTextInputSheet,
+              inlineUnlockSerial == nil,
+              let expectedDisplayId = session.currentVirtualDisplayNumericId else {
+            return
+        }
+
+        let serial = session.resolvedSerial
+        let listenPort = Int(ADBClient.shared().listenPort)
+        guard !serial.isEmpty, listenPort > 0 else { return }
+
+        focusProbeGeneration &+= 1
+        let activeGen = focusProbeGeneration
+        focusProbeTask?.cancel()
+
+        focusProbeTask = Task { @MainActor in
+            // Pulse 1 (+130ms): let Android settle focus transition after touchUp.
+            try? await Task.sleep(nanoseconds: 130_000_000)
+            guard !Task.isCancelled, focusProbeGeneration == activeGen, session.state.isStreaming else { return }
+
+            let firstResult = await AndroidInputFocusProbe.probeAsync(
+                serial: serial,
+                listenPort: listenPort,
+                expectedDisplayId: expectedDisplayId,
+                timeoutSeconds: AndroidInputFocusProbe.defaultTimeoutSeconds
+            )
+            guard !Task.isCancelled, focusProbeGeneration == activeGen, session.state.isStreaming else { return }
+
+            switch firstResult {
+            case .focusedEditable(let focusState):
+                displaySurfaceBox.view?.setDirectKeyboardActive(true, focusState: focusState)
+                return
+            case .otherDisplay, .unknown, .focusedNonEditable:
+                break
+            }
+
+            // Pulse 2 (+320ms total): catch slower WebView / chat / OEM IME focus updates.
+            try? await Task.sleep(nanoseconds: 190_000_000)
+            guard !Task.isCancelled, focusProbeGeneration == activeGen, session.state.isStreaming else { return }
+
+            let secondResult = await AndroidInputFocusProbe.probeAsync(
+                serial: serial,
+                listenPort: listenPort,
+                expectedDisplayId: expectedDisplayId,
+                timeoutSeconds: AndroidInputFocusProbe.defaultTimeoutSeconds
+            )
+            guard !Task.isCancelled, focusProbeGeneration == activeGen, session.state.isStreaming else { return }
+
+            switch secondResult {
+            case .focusedEditable(let focusState):
+                displaySurfaceBox.view?.setDirectKeyboardActive(true, focusState: focusState)
+            case .focusedNonEditable:
+                if isDirectKeyboardActive {
+                    displaySurfaceBox.view?.setDirectKeyboardActive(false)
+                }
+            case .otherDisplay, .unknown:
+                break
+            }
+        }
+    }
+
     // MARK: - Close Window
 
     private func closeThisWindow() {
         ScrcpyHaptics.lightImpact()
+        cancelFocusProbeAndDismissKeyboard()
         session.stop()
 
         if isDedicatedWindowScene,

@@ -46,6 +46,32 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         return layer
     }()
 
+    /// Enables the embedded iOS/iPadOS software keyboard proxy & single-tap focus callback.
+    /// Must remain `false` for `NativeMainDisplayUnlockRepresentable` (`display_id=0` unlock mini-window).
+    public var isDirectKeyboardEnabled: Bool = false {
+        didSet {
+            if isDirectKeyboardEnabled {
+                installDirectKeyboardProxyIfNeeded()
+            } else {
+                teardownDirectKeyboard()
+            }
+        }
+    }
+    /// Reports when the embedded software keyboard proxy becomes active/inactive.
+    public var onDirectKeyboardActiveChanged: ((Bool) -> Void)?
+    /// Reports a qualifying short single-finger tap (`< 14pt` travel, `< 350ms` duration, zero multi-touch).
+    public var onDirectSingleTapEnded: (() -> Void)?
+
+    public var isDirectKeyboardActive: Bool {
+        directKeyboardProxy?.isDirectKeyboardActive ?? false
+    }
+
+    private var directKeyboardProxy: VirtualAppDirectKeyboardProxyView?
+    private var singleTapCandidateTouchID: ObjectIdentifier?
+    private var singleTapStartPoint: CGPoint = .zero
+    private var singleTapStartTime: CFTimeInterval = 0
+    private var singleTapInvalidated: Bool = false
+
     private var touchPointerMap: [ObjectIdentifier: UInt64] = [:]
     private var lastTouchMoveTimestamps: [UInt64: CFTimeInterval] = [:]
     private let minTouchMoveInterval: CFTimeInterval = 1.0 / 60.0 // Cap 120/240Hz ProMotion flood to crisp 60Hz
@@ -137,7 +163,61 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         displayLayer.frame = bounds
         CATransaction.commit()
 
+        layoutDirectKeyboardProxyAnchor()
         reportViewportBoundsIfNeeded()
+    }
+
+    public func setDirectKeyboardActive(_ active: Bool, focusState: AndroidInputFocusState? = nil) {
+        guard isDirectKeyboardEnabled else { return }
+        if active {
+            installDirectKeyboardProxyIfNeeded()
+            _ = directKeyboardProxy?.activate(focusState: focusState)
+        } else {
+            directKeyboardProxy?.deactivateSafely()
+        }
+    }
+
+    public func teardownDirectKeyboard() {
+        directKeyboardProxy?.deactivateSafely()
+        directKeyboardProxy?.removeFromSuperview()
+        directKeyboardProxy = nil
+    }
+
+    private func installDirectKeyboardProxyIfNeeded() {
+        guard isDirectKeyboardEnabled, directKeyboardProxy == nil else { return }
+        let proxy = VirtualAppDirectKeyboardProxyView(frame: .zero, textContainer: nil)
+        proxy.onEmitAction = { [weak self] action in
+            self?.dispatchDirectKeyboardAction(action)
+        }
+        proxy.onActiveStateChanged = { [weak self] active in
+            self?.onDirectKeyboardActiveChanged?(active)
+        }
+        addSubview(proxy)
+        directKeyboardProxy = proxy
+        layoutDirectKeyboardProxyAnchor()
+    }
+
+    private func layoutDirectKeyboardProxyAnchor() {
+        guard let proxy = directKeyboardProxy else { return }
+        // Anchor inside visible bottom safe area so iOS/iPadOS IME candidates anchor cleanly.
+        let safeBottom = safeAreaInsets.bottom
+        let anchorY = max(0, bounds.height - safeBottom - 2)
+        proxy.frame = CGRect(x: max(0, bounds.width * 0.5 - 1), y: anchorY, width: 2, height: 2)
+    }
+
+    private func dispatchDirectKeyboardAction(_ action: VirtualAppDirectKeyboardAction) {
+        guard let session else { return }
+        switch action {
+        case .tapKeycode(let code):
+            session.sendKeycode(code, action: .down, metaState: 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak session] in
+                session?.sendKeycode(code, action: .up, metaState: 0)
+            }
+        case .injectASCII(let text):
+            session.sendText(text)
+        case .pasteUnicode(let text):
+            session.pasteText(text)
+        }
     }
 
     public func reportViewportBoundsIfNeeded(forceNotifyHost: Bool = false) {
@@ -279,6 +359,19 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     // MARK: - Multi-Touch Handling
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if isDirectKeyboardEnabled {
+            let activeCount = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+            if activeCount == 1, touches.count == 1, let firstTouch = touches.first, touchPointerMap.isEmpty {
+                singleTapCandidateTouchID = ObjectIdentifier(firstTouch)
+                singleTapStartPoint = firstTouch.location(in: self)
+                singleTapStartTime = CACurrentMediaTime()
+                singleTapInvalidated = false
+            } else {
+                singleTapInvalidated = true
+                singleTapCandidateTouchID = nil
+            }
+        }
+
         for touch in touches {
             let key = ObjectIdentifier(touch)
             let pid: UInt64
@@ -296,6 +389,16 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if isDirectKeyboardEnabled, let candidateID = singleTapCandidateTouchID, !singleTapInvalidated {
+            for touch in touches where ObjectIdentifier(touch) == candidateID {
+                let loc = touch.location(in: self)
+                let dist = hypot(loc.x - singleTapStartPoint.x, loc.y - singleTapStartPoint.y)
+                if dist >= 14.0 {
+                    singleTapInvalidated = true
+                }
+            }
+        }
+
         let now = CACurrentMediaTime()
         for touch in touches {
             let key = ObjectIdentifier(touch)
@@ -310,6 +413,20 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        var didCompleteShortSingleTap = false
+        if isDirectKeyboardEnabled, let candidateID = singleTapCandidateTouchID {
+            for touch in touches where ObjectIdentifier(touch) == candidateID {
+                let loc = touch.location(in: self)
+                let dist = hypot(loc.x - singleTapStartPoint.x, loc.y - singleTapStartPoint.y)
+                let duration = CACurrentMediaTime() - singleTapStartTime
+                if !singleTapInvalidated && dist < 14.0 && duration < 0.35 {
+                    didCompleteShortSingleTap = true
+                }
+                singleTapCandidateTouchID = nil
+                singleTapInvalidated = false
+            }
+        }
+
         for touch in touches {
             let key = ObjectIdentifier(touch)
             guard let pid = touchPointerMap.removeValue(forKey: key) else { continue }
@@ -317,9 +434,16 @@ public final class NativeVirtualAppDisplayUIView: UIView {
             guard let remotePt = mappedRemotePoint(for: touch.location(in: self)) else { continue }
             session?.sendTouch(action: .up, pointerId: pid, remotePoint: remotePt, pressure: 0.0)
         }
+
+        if didCompleteShortSingleTap {
+            onDirectSingleTapEnded?()
+        }
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        singleTapCandidateTouchID = nil
+        singleTapInvalidated = true
+
         for touch in touches {
             let key = ObjectIdentifier(touch)
             guard let pid = touchPointerMap.removeValue(forKey: key) else { continue }
@@ -420,24 +544,35 @@ public final class NativeVirtualAppDisplayUIView: UIView {
 struct NativeVirtualAppDisplayRepresentable: UIViewRepresentable {
     @ObservedObject var session: NativeVirtualAppSession
     var onResolveWindow: ((UIWindow?) -> Void)?
+    var onResolveDisplayView: ((NativeVirtualAppDisplayUIView?) -> Void)?
     var onViewportBoundsChanged: ((CGSize, CGFloat) -> Void)?
+    var onDirectKeyboardActiveChanged: ((Bool) -> Void)?
+    var onDirectSingleTapEnded: (() -> Void)?
 
     func makeUIView(context: Context) -> NativeVirtualAppDisplayUIView {
         let view = NativeVirtualAppDisplayUIView()
         view.session = session
+        view.isDirectKeyboardEnabled = true
         view.onViewportBoundsChanged = onViewportBoundsChanged
+        view.onDirectKeyboardActiveChanged = onDirectKeyboardActiveChanged
+        view.onDirectSingleTapEnded = onDirectSingleTapEnded
         session.onVideoSampleBuffer = { [weak view] sampleBuffer, flushFirst in
             view?.enqueueDecodedFrame(sampleBuffer, flushFirst: flushFirst)
         }
         session.onRequestLayerFlush = { [weak view] in
             view?.flushLayer()
         }
+        onResolveDisplayView?(view)
         return view
     }
 
     func updateUIView(_ uiView: NativeVirtualAppDisplayUIView, context: Context) {
         uiView.session = session
+        uiView.isDirectKeyboardEnabled = true
         uiView.onViewportBoundsChanged = onViewportBoundsChanged
+        uiView.onDirectKeyboardActiveChanged = onDirectKeyboardActiveChanged
+        uiView.onDirectSingleTapEnded = onDirectSingleTapEnded
+        onResolveDisplayView?(uiView)
         if let win = uiView.window {
             onResolveWindow?(win)
         }
@@ -446,6 +581,9 @@ struct NativeVirtualAppDisplayRepresentable: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: NativeVirtualAppDisplayUIView, coordinator: ()) {
         uiView.onViewportBoundsChanged = nil
+        uiView.onDirectKeyboardActiveChanged = nil
+        uiView.onDirectSingleTapEnded = nil
+        uiView.teardownDirectKeyboard()
         uiView.flushLayer()
     }
 }

@@ -371,6 +371,12 @@ public enum ScrcpyV4TargetDisplay: Equatable {
     case mainDisplay(maxSize: Int)
 }
 
+public enum ScrcpyV4DisplayImePolicy: String, Codable, Equatable, Sendable {
+    case hide = "hide"
+    case local = "local"
+    case fallback = "fallback"
+}
+
 public struct ScrcpyV4ServerLaunchConfig: Equatable {
     /// Dedicated virtual-display server binary (scrcpy v5.2), kept isolated from the
     /// legacy C/SDL3 main-screen mirroring server (`scrcpy-server`, v4.0).
@@ -395,6 +401,7 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
     public let vdDestroyContent: Bool
     public let vdSystemDecorations: Bool
     public let vdDesktopMode: Bool
+    public let displayImePolicy: ScrcpyV4DisplayImePolicy
     public let flexDisplay: Bool
     public let ignoreVideoEncoderConstraints: Bool
     public let vdName: String?
@@ -410,6 +417,7 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         vdDestroyContent: Bool = true,
         vdSystemDecorations: Bool = false,
         vdDesktopMode: Bool = false,
+        displayImePolicy: ScrcpyV4DisplayImePolicy = .hide,
         flexDisplay: Bool = true,
         ignoreVideoEncoderConstraints: Bool = false,
         vdName: String? = nil,
@@ -428,6 +436,7 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         self.vdSystemDecorations = vdSystemDecorations
         // scrcpy v5.2 asserts `!vdDesktopMode || vdSystemDecorations`.
         self.vdDesktopMode = vdSystemDecorations && vdDesktopMode
+        self.displayImePolicy = displayImePolicy
         self.flexDisplay = flexDisplay
         self.ignoreVideoEncoderConstraints = ignoreVideoEncoderConstraints
         let sanitizedName = vdName?.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
@@ -458,6 +467,7 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         self.vdDestroyContent = false
         self.vdSystemDecorations = false
         self.vdDesktopMode = false
+        self.displayImePolicy = .local
         self.flexDisplay = false
         self.ignoreVideoEncoderConstraints = false
         self.vdName = nil
@@ -517,7 +527,7 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         case .virtualDisplay(let spec):
             args.append(contentsOf: [
                 "new_display=\(spec.scrcpyFlagValue)",
-                "display_ime_policy=local",
+                "display_ime_policy=\(displayImePolicy.rawValue)",
                 "vd_destroy_content=\(vdDestroyContent ? "true" : "false")",
                 "vd_system_decorations=\(vdSystemDecorations ? "true" : "false")",
                 "power_on=\(powerOn ? "true" : "false")",
