@@ -61,19 +61,36 @@ object ServiceStateBus {
     }
 
     fun loadConfig(context: Context): VirtualCamConfig {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val cfg = VirtualCamConfig(
-            enabled = prefs.getBoolean(KEY_ENABLED, true),
-            listenPort = prefs.getInt(KEY_PORT, ScamProtocol.DEFAULT_PORT)
-                .coerceIn(1024, 65535),
-            rotationOverrideDegrees = prefs.getInt(KEY_ROTATION_OVERRIDE, VirtualCamConfig.ROTATION_AUTO),
-            mirrorHorizontal = prefs.getBoolean(KEY_MIRROR_HORIZONTAL, false),
-            engine = VirtualCamEngine.fromPrefValue(prefs.getString(KEY_ENGINE, VirtualCamEngine.SYSTEM_RECAM.prefValue)),
-            lensFilter = LensFilterMode.fromWireValue(prefs.getString(KEY_LENS_FILTER, LensFilterMode.ALL.wireValue)),
-            hapticSyncEnabled = prefs.getBoolean(KEY_HAPTIC_SYNC_ENABLED, true),
-        )
+        val cfg = readConfigReadOnly(context)
         frameStore.updateConfig(cfg)
         return cfg
+    }
+
+    /**
+     * Pure read-only configuration reader for Companion telemetry & `remote_cam_status`.
+     * Never triggers `su` or mutates runtime state.
+     */
+    fun readConfigReadOnly(context: Context?): VirtualCamConfig {
+        if (context == null) return frameStore.getConfig()
+        return runCatching {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            VirtualCamConfig(
+                enabled = prefs.getBoolean(KEY_ENABLED, true),
+                listenPort = prefs.getInt(KEY_PORT, ScamProtocol.DEFAULT_PORT)
+                    .coerceIn(1024, 65535),
+                rotationOverrideDegrees = prefs.getInt(KEY_ROTATION_OVERRIDE, VirtualCamConfig.ROTATION_AUTO),
+                mirrorHorizontal = prefs.getBoolean(KEY_MIRROR_HORIZONTAL, false),
+                engine = VirtualCamEngine.fromPrefValue(
+                    prefs.getString(KEY_ENGINE, VirtualCamEngine.SYSTEM_RECAM.prefValue),
+                ),
+                lensFilter = LensFilterMode.fromWireValue(
+                    prefs.getString(KEY_LENS_FILTER, LensFilterMode.ALL.wireValue),
+                ),
+                hapticSyncEnabled = prefs.getBoolean(KEY_HAPTIC_SYNC_ENABLED, true),
+            )
+        }.getOrElse {
+            frameStore.getConfig()
+        }
     }
 
     fun saveConfig(context: Context, config: VirtualCamConfig) {

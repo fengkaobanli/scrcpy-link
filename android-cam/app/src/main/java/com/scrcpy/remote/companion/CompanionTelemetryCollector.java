@@ -1,7 +1,6 @@
 package com.scrcpy.remote.companion;
 
 import android.annotation.SuppressLint;
-import android.app.NotificationManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.content.Context;
@@ -15,6 +14,9 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
+
+import com.fengkaobanli.scrcpycam.companion.CompanionRemoteCamController;
+import com.fengkaobanli.scrcpycam.companion.RemoteCamStatusSnapshot;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -73,33 +75,100 @@ public final class CompanionTelemetryCollector {
         }
     }
 
-    public static String buildPermissionsJson(Context context) {
-        JSONObject root = new JSONObject();
+    public static final class PermissionsSnapshot {
+        public final boolean notificationListener;
+        public final boolean postNotifications;
+        public final boolean ignoringBatteryOptimizations;
+        public final boolean remoteCamRunning;
+        public final int remoteCamPort;
+        public final int companionVersion;
+
+        public PermissionsSnapshot(
+                boolean notificationListener,
+                boolean postNotifications,
+                boolean ignoringBatteryOptimizations,
+                boolean remoteCamRunning,
+                int remoteCamPort,
+                int companionVersion
+        ) {
+            this.notificationListener = notificationListener;
+            this.postNotifications = postNotifications;
+            this.ignoringBatteryOptimizations = ignoringBatteryOptimizations;
+            this.remoteCamRunning = remoteCamRunning;
+            this.remoteCamPort = remoteCamPort;
+            this.companionVersion = companionVersion;
+        }
+    }
+
+    public static boolean resolvePostNotificationsGranted(int sdkInt, boolean runtimePermissionGranted) {
+        if (sdkInt < 33) {
+            return true;
+        }
+        return runtimePermissionGranted;
+    }
+
+    public static boolean isIgnoringBatteryOptimizations(Context context) {
+        if (context == null) return false;
+        try {
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            String pkg = context.getPackageName();
+            return pm != null && pkg != null && !pkg.isEmpty() && pm.isIgnoringBatteryOptimizations(pkg);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Collects read-only permission, keep-alive, and in-memory remote camera state.
+     * Guaranteed NEVER to execute `su` or trigger any Root probe.
+     */
+    public static PermissionsSnapshot collectPermissionsSnapshot(Context context) {
         boolean notifListener = false;
-        boolean postNotifs = true;
+        boolean runtimeNotifGranted = true;
+        boolean ignoringBattery = false;
         try {
             notifListener = CompanionNotificationListener.isNotificationAccessEnabled(context);
         } catch (Throwable ignored) {}
 
         try {
-            if (context != null) {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    postNotifs = context.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
-                            == PackageManager.PERMISSION_GRANTED;
-                } else {
-                    NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-                    postNotifs = nm == null || nm.areNotificationsEnabled();
-                }
+            if (context != null && Build.VERSION.SDK_INT >= 33) {
+                runtimeNotifGranted = context.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        == PackageManager.PERMISSION_GRANTED;
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            runtimeNotifGranted = false;
+        }
+        boolean postNotifs = resolvePostNotificationsGranted(Build.VERSION.SDK_INT, runtimeNotifGranted);
 
-        try {
-            root.put("type", "permissions");
-            root.put("notification_listener", notifListener);
-            root.put("post_notifications", postNotifs);
-            root.put("companion_version", CompanionService.PROTOCOL_VERSION);
-        } catch (Throwable ignored) {}
-        return root.toString();
+        ignoringBattery = isIgnoringBatteryOptimizations(context);
+
+        RemoteCamStatusSnapshot remoteCam = CompanionRemoteCamController.readStatusSnapshot(context);
+
+        return new PermissionsSnapshot(
+                notifListener,
+                postNotifs,
+                ignoringBattery,
+                remoteCam.getRunning(),
+                remoteCam.getPort(),
+                CompanionService.PROTOCOL_VERSION
+        );
+    }
+
+    public static String serializePermissionsJson(PermissionsSnapshot snap) {
+        StringBuilder sb = new StringBuilder(224);
+        sb.append("{\"type\":\"permissions\"")
+                .append(",\"notification_listener\":").append(snap.notificationListener)
+                .append(",\"post_notifications\":").append(snap.postNotifications)
+                .append(",\"ignoring_battery_optimizations\":").append(snap.ignoringBatteryOptimizations)
+                .append(",\"remote_cam_running\":").append(snap.remoteCamRunning)
+                .append(",\"remote_cam_port\":").append(snap.remoteCamPort)
+                .append(",\"companion_version\":").append(snap.companionVersion)
+                .append('}');
+        return sb.toString();
+    }
+
+    public static String buildPermissionsJson(Context context) {
+        return serializePermissionsJson(collectPermissionsSnapshot(context));
     }
 
     public static String buildNotificationsJson(Context context) {

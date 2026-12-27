@@ -8,7 +8,7 @@
 - **iOS / iPadOS（`scrcpy-app/`）**：Swift 5/6 + Objective-C/C++，Xcode 16.4+（`objectVersion = 77`），静态链接 `libscrcpy.a` / `libSDL3.a` (3.4.8) / `FFmpeg` (8.1.1) / `libadb-full.a` / `libtsnet-forwarder.a`。
   - Bundle ID：`com.mobile.scrcpy-ios.remotecam`，Display Name：`Scrcpy Remote Cam`，URL Scheme：`scrcpy2://`、`scrcpy2cam://`。
 - **Android 伴生端（`android-cam/`）**：Kotlin + Java，JDK 17，AGP/Gradle，`minSdk 26` / `targetSdk 35`，ViewBinding + Material 3。
-  - `applicationId`：`com.fengkaobanli.scrcpylink`（`v1.2.0` / `versionCode 3`）；`namespace`：`com.fengkaobanli.scrcpycam`（刻意保留）。
+  - `applicationId`：`com.fengkaobanli.scrcpylink`（`v1.2.1` / `versionCode 4`）；`namespace`：`com.fengkaobanli.scrcpycam`（刻意保留）。
 - **底层移植与脚本**：`porting/`（C/C++/Go/Java patch）、`scripts/`（CI 构建/图标/文档校验）、`assets/app-icon/`（`v4-B` 单源 SVG）、`.github/workflows/`。
 
 ## 2. 子系统路由表（10 秒直达目标文件）

@@ -1,4 +1,4 @@
-# Android 伴生端开发手册（`Scrcpy Link 伴生 v1.2.0`）
+# Android 伴生端开发手册（`Scrcpy Link 伴生 v1.2.1`）
 
 本手册面向 `android-cam/` 子项目的开发、调试、测试与发布维护。
 
@@ -10,12 +10,13 @@
 
 | 标识项 | 当前值 | 约束说明 |
 | --- | --- | --- |
-| `applicationId` | `com.fengkaobanli.scrcpylink` | 安装包名（`v1.2.0` / `versionCode = 3`），iOS 端第 1 顺位识别目标 |
+| `applicationId` | `com.fengkaobanli.scrcpylink` | 安装包名（`v1.2.1` / `versionCode = 4`），iOS 端第 1 顺位识别目标 |
 | `namespace` | `com.fengkaobanli.scrcpycam` | **禁止重命名**（保持 Kotlin 源码包、`R` 类与历史引用稳定） |
 | Xposed 入口（`assets/xposed_init`） | `com.fengkaobanli.scrcpycam.hook.VirtualCamHookEntry` | **禁止重命名**（保持 LSPosed 模块加载与作用域兼容） |
 | 伴生主服务（exported） | `com.scrcpy.remote.companion.CompanionService` | **禁止改包/改名**，完整组件名 `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService` |
 | 通知监听服务（exported） | `com.scrcpy.remote.companion.CompanionNotificationListener` | **禁止改包/改名**，供 `cmd notification allow_listener` 授权 |
-| 启动跳板页（exported） | `com.scrcpy.remote.companion.CompanionLaunchActivity` | **禁止改包/改名**，用于 ADB 唤醒与保活跳板 |
+| 启动跳板页（exported） | `com.scrcpy.remote.companion.CompanionLaunchActivity` | **禁止改包/改名**，无 extra 保持 ADB 唤醒 `CompanionService`；`remote_cam` 模式强制校验进程内一次性随机令牌，防止外部滥用触发 `su` |
+| 虚拟相机前台服务（**non-exported**） | `com.fengkaobanli.scrcpycam.stream.RemoteCamForegroundService` | **必须保持 `android:exported="false"`**，仅允许同进程 UI 或 `CompanionService` 经 `CompanionRemoteCamController` 受控启停 |
 | SDK / 工具链 | `minSdk 26`、`compileSdk 35`、`targetSdk 35`、`JDK 17` | `ViewBinding` + `BuildConfig` 启用；`release` 默认用 `debug` keystore 签名以便开源/Root 设备直装 |
 
 ---
@@ -46,7 +47,7 @@
 | --- | --- |
 | `java/com/scrcpy/remote/companion/` | 伴生服务 v3 纯 Java 实现：`CompanionService.java`（`localabstract:scrcpy_companion` 套接字服务 + Android 15 `dataSync` `onTimeout` 优雅退出）、`CompanionNotificationListener.java`（通知与 MediaSession 监控 + 三代自我通知防循环）、`CompanionTelemetryCollector.java`（电量/状态/音量 JSON）、`CompanionAppScanner.java`（应用与分身扫描）、`CompanionIconEngine.java`（多用户高清图标渲染）、`CompanionLaunchActivity.java` |
 | `java/com/fengkaobanli/scrcpycam/` | `MainActivity.kt`（双 Tab 交互与生命周期）、`ScrcpyCamApp.kt`（Application 入口） |
-| `.../companion/` | `CompanionBridge.kt`（Kotlin 桥接层，封装 `CompanionService` 状态监听与启停） |
+| `.../companion/` | `CompanionBridge.kt`（Kotlin 桥接层）、`CompanionRemoteCamController.kt`（`CMD` 远程相机受控启停/只读状态与进程内一次性跳板令牌鉴权，只读路径零 `su`） |
 | `.../device/` | `AdbDebugStatusReader.kt`、`DeviceIdentityResolver.kt`、`DeviceCardPresentation.kt` |
 | `.../ui/` | `TabAndRootProbePolicy.kt`（零 `su` 策略状态机）、`VirtualCamUiPolicy.kt`（引擎自适应 UI 策略） |
 | `.../stream/` | `RemoteCamForegroundService.kt`（前台服务，协调双引擎）、`RemoteCamServer.kt`（TCP `19527` 复用 `SCAM` + `SCMC`）、`ScamProtocol.kt`、`ScmcHapticProtocol.kt`、`RecamEngineManager.kt`、`RecamTcpBridge.kt`、`H264Decoder.kt`、`YuvConverter.kt`、`FrameStore.kt`、`LoopbackRelayServer.kt`、`LoopbackRelayClient.kt`、`LoopbackRelayProtocol.kt`、`ServicePowerPolicy.kt`、`ServiceStateBus.kt`、`NetworkUtils.kt` |
@@ -81,19 +82,20 @@
 
 ## 6. 单元测试清单、构建与 `aapt2` 产物校验
 
-### 6.1 全部 12 个单元测试套件（`android-cam/app/src/test/`）
-1. `companion/CompanionUnifiedContractTest.kt`（三代包名、Action、组件名与自我通知过滤契约）
-2. `companion/CompanionInternalHelpersTest.java`（协议 `PONG`/选项解析/工具方法）
-3. `device/AdbDebugStatusReaderTest.kt`（只读 ADB/无线调试状态读取）
-4. `device/DeviceCardPresentationTest.kt`（设备卡片信息展示）
-5. `device/DeviceIdentityResolverTest.kt`（机型与品牌映射）
-6. `stream/ScamProtocolTest.kt`（`SCAM v1` 帧头、16 MiB 上限、RAW NV12 尺寸校验与分包读取）
-7. `stream/ScmcHapticProtocolTest.kt`（`SCMC v1` `EVT_HAPTIC 0x11` 20 字节编解码）
-8. `stream/RecamBridgeAndFilterTest.kt`（ReCam 桥接与镜头过滤逻辑）
-9. `stream/LoopbackRelayTest.kt`（LSPosed 回环中继协议）
-10. `stream/ServicePowerPolicyTest.kt`（WakeLock / WifiLock 策略）
-11. `stream/YuvConverterTest.kt`（NV12 / YUV 格式转换）
-12. `ui/TabAndEngineUiPolicyTest.kt`（Tab 1 零 `su` 状态机与引擎自适应 UI 策略）
+### 6.1 全部 13 个单元测试套件（`android-cam/app/src/test/`）
+1. `companion/CompanionUnifiedContractTest.kt`（三代包名、Action、组件名、`versionCode=4`、`RemoteCamForegroundService` 非导出与自我通知过滤契约）
+2. `companion/CompanionRemoteCamAndTelemetryTest.kt`（`start_remote_cam` / `stop_remote_cam` / `remote_cam_status` 分发、FGS 限制跳板兜底、一次性令牌防重放/防伪造、`permissions` 遥测新增字段与零 `su` 只读保证）
+3. `companion/CompanionInternalHelpersTest.java`（协议 `PONG`/选项解析/活跃连接计数/工具方法）
+4. `device/AdbDebugStatusReaderTest.kt`（只读 ADB/无线调试状态读取）
+5. `device/DeviceCardPresentationTest.kt`（设备卡片信息展示）
+6. `device/DeviceIdentityResolverTest.kt`（机型与品牌映射）
+7. `stream/ScamProtocolTest.kt`（`SCAM v1` 帧头、16 MiB 上限、RAW NV12 尺寸校验与分包读取）
+8. `stream/ScmcHapticProtocolTest.kt`（`SCMC v1` `EVT_HAPTIC 0x11` 20 字节编解码）
+9. `stream/RecamBridgeAndFilterTest.kt`（ReCam 桥接与镜头过滤逻辑）
+10. `stream/LoopbackRelayTest.kt`（LSPosed 回环中继协议）
+11. `stream/ServicePowerPolicyTest.kt`（WakeLock / WifiLock 策略）
+12. `stream/YuvConverterTest.kt`（NV12 / YUV 格式转换）
+13. `ui/TabAndEngineUiPolicyTest.kt`（Tab 1 零 `su` 状态机与引擎自适应 UI 策略）
 
 ### 6.2 本地构建与 APK 元数据核验命令
 ```sh

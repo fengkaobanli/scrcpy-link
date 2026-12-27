@@ -64,4 +64,13 @@ object CompanionBridge {
 
     fun buildNotificationListenerSettingsIntent(): Intent =
         Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+
+    fun readRemoteCamStatus(context: Context?): RemoteCamStatusSnapshot =
+        CompanionRemoteCamController.readStatusSnapshot(context)
+
+    fun startRemoteCamControlled(context: Context?): RemoteCamCommandResult =
+        CompanionRemoteCamController.handleStartRemoteCam(context)
+
+    fun stopRemoteCamControlled(context: Context?): RemoteCamCommandResult =
+        CompanionRemoteCamController.handleStopRemoteCam(context)
 }

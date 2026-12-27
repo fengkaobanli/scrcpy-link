@@ -80,15 +80,25 @@
 
 **4 种 JSON-Lines 推送报文格式（每行一个 JSON 对象）**：
 
-1. **`permissions`**：
+1. **`permissions`**（`v1.2.1` 起补充保活与远程相机只读状态，全量字段严格零 `su`）：
    ```json
    {
      "type": "permissions",
      "notification_listener": true,
      "post_notifications": true,
+     "ignoring_battery_optimizations": true,
+     "remote_cam_running": false,
+     "remote_cam_port": 19527,
      "companion_version": 3
    }
    ```
+   - `notification_listener` (`Boolean`)：通知使用权（`CompanionNotificationListener`）是否已授予；
+   - `post_notifications` (`Boolean`)：Android 13+（API 33+）为 `POST_NOTIFICATIONS` 运行时权限授予态，Android 12 及以下恒为 `true`；
+   - `ignoring_battery_optimizations` (`Boolean`)：`PowerManager.isIgnoringBatteryOptimizations(packageName)`；
+   - `remote_cam_running` (`Boolean`)：纯内存读取 `ServiceStateBus` 状态，**绝不触发 `su`**；
+   - `remote_cam_port` (`Int`)：当前配置的 SCAM TCP 端口（默认 `19527`）；
+   - `companion_version` (`Int`)：协议版本 `3`（向后兼容）。
+   - 当远程通过 `CMD` 执行 `start_remote_cam` / `stop_remote_cam` 后，服务端会立即唤醒 `SUBSCRIBE` 推送最新 `permissions` 与 `telemetry`。
 2. **`telemetry`**：
    ```json
    {
@@ -156,24 +166,59 @@
    ```
 
 ### 3.5 `CMD <json>` — 远程控制指令
-- **请求**：`CMD {"action": "...", ...}\n`
-- **支持的 `action` 列表**：
+- **请求**：`CMD {"action": "...", ...}\n` 或 `CMD {"op": "...", ...}\n`（服务端同时兼容 `op` 与 `action` 字段，优先读取 `op`，为空则回退 `action`）。
+- **既有基础控制 `action` 列表**：
 
-| `action` | 附加参数 | 行为 |
+| `action` / `op` | 附加参数 | 行为 |
 | --- | --- | --- |
 | `media_play_pause` | 无 | 切换媒体播放/暂停 |
 | `media_play` | 无 | 媒体播放 |
 | `media_pause` | 无 | 媒体暂停 |
 | `media_next` | 无 | 下一曲 |
 | `media_prev` | 无 | 上一曲 |
-| `set_volume` | `stream` (`music`/`ring`/`notification`/`alarm`), `value` (int) | 设置对应音频流音量（自动钳制在 `[min, max]`）并立即唤醒 `telemetry` 订阅推送 |
+| `set_volume` | `stream` (`music`/`ring`/`notification`/`alarm`), `value` (int) | 设置对应音频流音量（自动钳制在 `[min, max]`）并立即唤醒 `telemetry` + `permissions` 订阅推送 |
 | `dismiss_notification` | `key` (string) | 通过 `CompanionNotificationListener` 清除单条通知 |
 | `clear_all_notifications` | 无 | 清除全部可清除通知 |
 | `open_notification_settings` | 无 | 打开系统 `ACTION_NOTIFICATION_LISTENER_SETTINGS` 授权页 |
 
-- **响应**：
+- **既有指令响应**：
   - 成功：`{"ok":true,"action":"<action>"}\n`
   - 失败：`{"ok":false,"error":"<reason>"}\n`
+
+- **`v1.2.1` 新增受控远程相机指令（安全同进程桥接）**：
+  - `RemoteCamForegroundService` 始终保持 `android:exported="false"`，外部第三方 App 无法直接拉起。
+  - **严格零 `su` 只读边界**：冷启动、健康检查、遥测采集与 `remote_cam_status` 均**绝不调用 `su`**，仅在收到显式 `start_remote_cam` 时才启动服务。
+  - 若严格 Android 12–16 ROM 后台直接拉起 FGS 抛出 `ForegroundServiceStartNotAllowedException` 或后台启动限制异常，服务端签发进程内一次性高熵随机令牌（`SecureRandom` 24 字节，15 秒过期，单次消费即销毁）并通过 `CompanionLaunchActivity` 跳板拉起；外部伪造 extra 无有效进程内令牌将被直接拒绝。
+
+| `op`（兼容 `action`） | 行为 |
+| --- | --- |
+| `start_remote_cam` | 同进程调用 `RemoteCamForegroundService.start(context)` 启动 TCP 19527 远程相机与震动转发服务；若遇后台 FGS 限制自动走令牌鉴权跳板兜底 |
+| `stop_remote_cam` | 同进程调用 `RemoteCamForegroundService.stop(context)` 优雅停止服务（未运行时幂等返回 `ok: true, running: false`） |
+| `remote_cam_status` | 纯只读读取内存 `ServiceStateBus` 与只读 `SharedPreferences` 状态，**绝不调用 `su`** |
+
+- **远程相机指令响应 JSON 结构（稳定全字段，同时返回 `op` 与 `action` 以便兼容）**：
+  ```json
+  {
+    "ok": true,
+    "op": "start_remote_cam",
+    "action": "start_remote_cam",
+    "running": true,
+    "starting": false,
+    "port": 19527,
+    "engine": "system_recam",
+    "streaming": false,
+    "client_connected": false,
+    "haptic_enabled": true,
+    "lsposed_active": false,
+    "launched_via": "direct",
+    "error_code": "",
+    "error": ""
+  }
+  ```
+  - `engine`：`String`，取值为 `"system_recam"` 或 `"lsposed"`；
+  - `starting`：`Boolean`，仅在异步启动已提交但 `ServiceStateBus` 尚未翻转为 `running=true` 时为 `true`；
+  - `launched_via`：`String`，取值为 `"direct"` / `"already_running"` / `"launch_activity_trampoline"` / `"trampoline_failed"` / `""`；
+  - `error_code`：`String`，成功为 `""`；失败时为 `"fgs_start_blocked"` / `"root_unavailable"` / `"lsposed_inactive"` / `"start_failed"` / `"stop_failed"` / `"invalid_context"`。
 
 ### 3.6 `STOP` — 优雅停止伴生服务
 - **请求**：`STOP\n`

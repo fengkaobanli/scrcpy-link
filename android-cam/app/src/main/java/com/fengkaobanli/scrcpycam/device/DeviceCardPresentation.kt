@@ -126,7 +126,7 @@ object DeviceCardPresentation {
         companionRunning: Boolean = false,
         notificationListenerGranted: Boolean = false,
         appPackageName: String = CompanionBridge.PACKAGE_NAME,
-        appVersionLabel: String = "v1.2.0 (3)",
+        appVersionLabel: String = "v1.2.1 (4)",
         companionActiveClients: Int = 0,
         companionActiveSubscribers: Int = 0,
         adbDebugState: AdbDebugState = AdbDebugState.UNKNOWN,

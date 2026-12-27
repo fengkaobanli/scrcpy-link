@@ -18,6 +18,8 @@ import android.util.Log;
 
 import com.fengkaobanli.scrcpycam.MainActivity;
 import com.fengkaobanli.scrcpycam.R;
+import com.fengkaobanli.scrcpycam.companion.CompanionRemoteCamController;
+import com.fengkaobanli.scrcpycam.companion.RemoteCamCommandResult;
 
 import org.json.JSONObject;
 
@@ -542,6 +544,7 @@ public final class CompanionService extends Service {
                 if (telemetryDirty.getAndSet(false)) {
                     if (!running.get() || !alive.get()) break;
                     writeJsonLine(writer, CompanionTelemetryCollector.buildTelemetryJson(this));
+                    writeJsonLine(writer, CompanionTelemetryCollector.buildPermissionsJson(this));
                     pushedTelemetryThisCycle = true;
                 }
 
@@ -572,9 +575,25 @@ public final class CompanionService extends Service {
         }
         try {
             JSONObject req = new JSONObject(jsonPayload);
-            String action = req.optString("action", "").trim();
+            String action = extractCommandName(jsonPayload, req);
             if (action.isEmpty()) {
-                writeCmdError(writer, "Missing action");
+                writeCmdError(writer, "Missing action or op");
+                return;
+            }
+
+            if (CompanionRemoteCamController.OP_START_REMOTE_CAM.equals(action)) {
+                RemoteCamCommandResult res = CompanionRemoteCamController.handleStartRemoteCam(this);
+                notifyTelemetrySubscribers();
+                writeJsonLine(writer, res.toJsonString());
+                return;
+            } else if (CompanionRemoteCamController.OP_STOP_REMOTE_CAM.equals(action)) {
+                RemoteCamCommandResult res = CompanionRemoteCamController.handleStopRemoteCam(this);
+                notifyTelemetrySubscribers();
+                writeJsonLine(writer, res.toJsonString());
+                return;
+            } else if (CompanionRemoteCamController.OP_REMOTE_CAM_STATUS.equals(action)) {
+                RemoteCamCommandResult res = CompanionRemoteCamController.handleRemoteCamStatus(this);
+                writeJsonLine(writer, res.toJsonString());
                 return;
             }
 
@@ -773,6 +792,38 @@ public final class CompanionService extends Service {
         return "PONG\t" + PROTOCOL_VERSION + "\t"
                 + CompanionAppScanner.sanitizeSingleLine(brand) + "\t"
                 + sdkInt + "\n";
+    }
+
+    public static String extractCommandName(String rawJson, JSONObject parsed) {
+        if (parsed != null) {
+            String op = parsed.optString("op", "");
+            if (op != null && !op.trim().isEmpty()) {
+                return op.trim();
+            }
+            String action = parsed.optString("action", "");
+            if (action != null && !action.trim().isEmpty()) {
+                return action.trim();
+            }
+        }
+        String opFallback = extractTopLevelJsonString(rawJson, "op");
+        if (!opFallback.isEmpty()) {
+            return opFallback;
+        }
+        return extractTopLevelJsonString(rawJson, "action");
+    }
+
+    static String extractTopLevelJsonString(String rawJson, String key) {
+        if (rawJson == null || rawJson.isEmpty() || key == null || key.isEmpty()) return "";
+        String needle = "\"" + key + "\"";
+        int keyIdx = rawJson.indexOf(needle);
+        if (keyIdx < 0) return "";
+        int colonIdx = rawJson.indexOf(':', keyIdx + needle.length());
+        if (colonIdx < 0) return "";
+        int quoteStart = rawJson.indexOf('"', colonIdx + 1);
+        if (quoteStart < 0) return "";
+        int quoteEnd = rawJson.indexOf('"', quoteStart + 1);
+        if (quoteEnd <= quoteStart) return "";
+        return rawJson.substring(quoteStart + 1, quoteEnd).trim();
     }
 
     public static String extractCmdJsonPayload(String trimmedRequestLine) {

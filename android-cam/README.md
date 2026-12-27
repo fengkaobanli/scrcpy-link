@@ -1,6 +1,6 @@
 # Scrcpy Link 伴生 / Scrcpy Link Companion (`android-cam`)
 
-Android Companion app (`com.fengkaobanli.scrcpylink`, `v1.2.0` / `versionCode 3`) for **Scrcpy Link** (`iOS / iPadOS`).
+Android Companion app (`com.fengkaobanli.scrcpylink`, `v1.2.1` / `versionCode 4`) for **Scrcpy Link** (`iOS / iPadOS`).
 
 ## Dual-Tab Architecture (v1.2.0)
 
@@ -12,7 +12,7 @@ Android Companion app (`com.fengkaobanli.scrcpylink`, `v1.2.0` / `versionCode 3`
   2. Notification Access (`CompanionNotificationListener`)
   3. Battery Optimization Whitelist (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` with graceful fallbacks)
   4. Read-Only Wireless Debugging / ADB Status (`Settings.Global` `adb_enabled` & `adb_wifi_enabled`)
-- **Device Overview & Diagnostics**: Auto-resolved vendor/marketing model, `com.fengkaobanli.scrcpylink · v1.2.0 (3)` identity, collapsible guide, and one-tap copy full diagnostics.
+- **Device Overview & Diagnostics**: Auto-resolved vendor/marketing model, `com.fengkaobanli.scrcpylink · v1.2.1 (4)` identity, collapsible guide, and one-tap copy full diagnostics.
 
 ### Tab 2 · Root Tools / Root 增强 (On-Demand Root / ReCam / LSPosed)
 - **Strict On-Demand Root Probing**: Runs Root (`su`) / ReCam checks only on first entry to Tab 2, explicit Refresh / Detect Environment on Tab 2, or `onResume` while on Tab 2.
@@ -25,9 +25,11 @@ Android Companion app (`com.fengkaobanli.scrcpylink`, `v1.2.0` / `versionCode 3`
 ## Component & Protocol Contract (iOS Alignment)
 
 - **Application ID**: `com.fengkaobanli.scrcpylink`
-- **Version**: `1.2.0` (`versionCode = 3`)
+- **Version**: `1.2.1` (`versionCode = 4`)
 - **Display Name**: `Scrcpy Link 伴生` (ZH) / `Scrcpy Link Companion` (EN)
 - **Companion Abstract Socket**: `localabstract:scrcpy_companion` (`PROTOCOL_VERSION = 3`, commands `PING`, `LIST`, `ICONS`, `SUBSCRIBE`, `CMD`, `STOP`)
+  - `CMD` supports controlled in-process remote camera operations (`{"op":"start_remote_cam"}`, `{"op":"stop_remote_cam"}`, `{"op":"remote_cam_status"}`) while keeping `RemoteCamForegroundService` `android:exported="false"`.
+  - `SUBSCRIBE` `permissions` payload includes read-only `notification_listener`, `post_notifications`, `ignoring_battery_optimizations`, `remote_cam_running`, `remote_cam_port`, and `companion_version`.
 - **Exported Components** (preserving legacy class names for protocol & Xposed stability):
   - `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionService`
   - `com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionNotificationListener`

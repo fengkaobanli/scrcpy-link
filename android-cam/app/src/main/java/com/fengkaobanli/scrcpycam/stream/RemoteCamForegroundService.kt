@@ -389,6 +389,7 @@ class RemoteCamForegroundService : Service() {
 
     private fun stopServers(stopRecamDaemon: Boolean) {
         serviceRunning.set(false)
+        ServiceStateBus.publishStatus(buildCurrentSnapshot())
         synchronized(schedulerLock) {
             pendingTickFuture?.cancel(false)
             pendingTickFuture = null

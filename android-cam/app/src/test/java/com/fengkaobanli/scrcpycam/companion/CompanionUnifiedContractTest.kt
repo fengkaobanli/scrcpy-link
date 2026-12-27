@@ -1,6 +1,7 @@
 package com.fengkaobanli.scrcpycam.companion
 
 import android.media.AudioManager
+import com.fengkaobanli.scrcpycam.BuildConfig
 import com.fengkaobanli.scrcpycam.device.AdbDebugState
 import com.fengkaobanli.scrcpycam.device.DeviceBrandInfo
 import com.fengkaobanli.scrcpycam.device.DeviceCardPresentation
@@ -25,6 +26,9 @@ class CompanionUnifiedContractTest {
     @Test
     fun unifiedComponentConstants_matchManifestAndProtocolContract() {
         assertEquals("com.fengkaobanli.scrcpylink", CompanionBridge.PACKAGE_NAME)
+        assertEquals("com.fengkaobanli.scrcpylink", BuildConfig.APPLICATION_ID)
+        assertEquals(4, BuildConfig.VERSION_CODE)
+        assertEquals("1.2.1", BuildConfig.VERSION_NAME)
         assertEquals("com.fengkaobanli.scrcpylink", VirtualCamHookEntry.SELF_PACKAGE)
         assertEquals("scrcpy_companion", CompanionBridge.SOCKET_NAME)
         assertEquals("localabstract:scrcpy_companion", CompanionBridge.ABSTRACT_SOCKET_ADDRESS)
@@ -41,6 +45,53 @@ class CompanionUnifiedContractTest {
         assertEquals(
             "com.fengkaobanli.scrcpylink/com.scrcpy.remote.companion.CompanionLaunchActivity",
             CompanionBridge.LAUNCH_ACTIVITY_COMPONENT,
+        )
+    }
+
+    @Test
+    fun manifestContract_keepsRemoteCamForegroundServiceNonExported() {
+        val manifestFile = listOf(
+            java.io.File("src/main/AndroidManifest.xml"),
+            java.io.File("app/src/main/AndroidManifest.xml"),
+        ).firstOrNull { it.isFile }
+        assertTrue("Expected AndroidManifest.xml to exist", manifestFile != null)
+        val xml = manifestFile!!.readText(Charsets.UTF_8)
+        val serviceMatch = Regex(
+            """<service\b[^>]*android:name="\.stream\.RemoteCamForegroundService"[^>]*/>""",
+            setOf(RegexOption.DOT_MATCHES_ALL),
+        ).find(xml)
+        assertTrue("Expected RemoteCamForegroundService declaration in manifest", serviceMatch != null)
+        assertTrue(
+            "RemoteCamForegroundService MUST stay android:exported=\"false\"",
+            serviceMatch!!.value.contains("""android:exported="false""""),
+        )
+    }
+
+    @Test
+    fun cmdExtraction_supportsBothOpAndLegacyActionKeys() {
+        assertEquals(
+            "start_remote_cam",
+            CompanionService.extractCommandName("""{"op":"start_remote_cam"}""", null),
+        )
+        assertEquals(
+            "stop_remote_cam",
+            CompanionService.extractCommandName("""{"op":"stop_remote_cam"}""", null),
+        )
+        assertEquals(
+            "remote_cam_status",
+            CompanionService.extractCommandName("""{"op":"remote_cam_status"}""", null),
+        )
+        assertEquals(
+            "set_volume",
+            CompanionService.extractCommandName("""{"action":"set_volume","stream":"music","value":8}""", null),
+        )
+        assertEquals(
+            "start_remote_cam",
+            CompanionService.extractCommandName("""{"action":"start_remote_cam"}""", null),
+        )
+        assertEquals(
+            "",
+            CompanionService.extractCommandName("""{}""", null),
         )
     }
 
@@ -197,7 +248,7 @@ class CompanionUnifiedContractTest {
             adbDebugState = AdbDebugState.WIRELESS_ENABLED,
             rootProbed = false,
         )
-        assertTrue(diagRootFree.contains("com.fengkaobanli.scrcpylink · v1.2.0 (3)"))
+        assertTrue(diagRootFree.contains("com.fengkaobanli.scrcpylink · v1.2.1 (4)"))
         assertTrue(diagRootFree.contains("伴生服务：运行中 · localabstract:scrcpy_companion · 协议 v3 · 活跃订阅 1 / 连接 2"))
         assertTrue(diagRootFree.contains("调试开关：无线调试已开启"))
         assertTrue(diagRootFree.contains("Root / LSPosed：未探测"))
